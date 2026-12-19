@@ -1,6 +1,8 @@
 //! Security and hardening tests covering archive attacks, checksum tampering, path traversal,
 //! privilege bit stripping, shell escaping, and `PATH` safety.
 
+mod common;
+
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
@@ -458,11 +460,11 @@ fn fetch_index_ignores_non_canonical_and_traversal_versions() {
 #[test]
 fn cli_rm_and_default_reject_path_traversal_arguments() {
     let home = TempDir::new().unwrap();
-    let init = Command::new(NBOX_BIN)
-        .arg("init")
-        .env("NBOX_HOME", home.path())
-        .output()
-        .unwrap();
+    let init = common::run_output(
+        Command::new(NBOX_BIN)
+            .arg("init")
+            .env("NBOX_HOME", home.path()),
+    );
     assert!(init.status.success());
 
     let nbox = home.path().join("bin/nbox");
@@ -475,22 +477,22 @@ fn cli_rm_and_default_reject_path_traversal_arguments() {
         "22.15.1/../../bin",
         "22.15",
     ] {
-        let rm_out = Command::new(&nbox)
-            .args(["rm", bad])
-            .env("NBOX_HOME", home.path())
-            .output()
-            .unwrap();
+        let rm_out = common::run_output(
+            Command::new(&nbox)
+                .args(["rm", bad])
+                .env("NBOX_HOME", home.path()),
+        );
         assert_eq!(rm_out.status.code(), Some(1), "rm accepted {bad:?}");
         assert!(
             home.path().join("bin/nbox").is_file(),
             "bin removed by {bad:?}"
         );
 
-        let def_out = Command::new(&nbox)
-            .args(["default", bad])
-            .env("NBOX_HOME", home.path())
-            .output()
-            .unwrap();
+        let def_out = common::run_output(
+            Command::new(&nbox)
+                .args(["default", bad])
+                .env("NBOX_HOME", home.path()),
+        );
         assert_eq!(def_out.status.code(), Some(1), "default accepted {bad:?}");
         assert!(
             !home.path().join("default").exists(),
@@ -503,11 +505,11 @@ fn cli_rm_and_default_reject_path_traversal_arguments() {
 fn init_escapes_shell_metacharacters_and_shims_work_with_spaces_and_dollars() {
     let base = TempDir::new().unwrap();
     let tricky_home = base.path().join("my $nbox dir");
-    let init = Command::new(NBOX_BIN)
-        .args(["init", "--shell", "bash"])
-        .env("NBOX_HOME", &tricky_home)
-        .output()
-        .unwrap();
+    let init = common::run_output(
+        Command::new(NBOX_BIN)
+            .args(["init", "--shell", "bash"])
+            .env("NBOX_HOME", &tricky_home),
+    );
     assert!(init.status.success());
 
     let export_line = String::from_utf8_lossy(&init.stdout).trim().to_owned();
@@ -523,11 +525,11 @@ fn init_escapes_shell_metacharacters_and_shims_work_with_spaces_and_dollars() {
     fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(tricky_home.join("default"), "22.15.1\n").unwrap();
 
-    let out = Command::new(tricky_home.join("shims/node"))
-        .arg("hello world")
-        .env("NBOX_HOME", &tricky_home)
-        .output()
-        .unwrap();
+    let out = common::run_output(
+        Command::new(tricky_home.join("shims/node"))
+            .arg("hello world")
+            .env("NBOX_HOME", &tricky_home),
+    );
     assert!(
         out.status.success(),
         "shim failed: {}",

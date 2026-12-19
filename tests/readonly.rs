@@ -1,5 +1,7 @@
 //! Integration tests verifying the read-only shim hot path under `chmod 555`.
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -70,8 +72,7 @@ fn build_fixture() -> (TempDir, TempDir) {
     fs::create_dir_all(&shims_dir).unwrap();
 
     let target_bin = bin_dir.join("nbox");
-    fs::copy(env!("CARGO_BIN_EXE_nbox"), &target_bin).unwrap();
-    fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(env!("CARGO_BIN_EXE_nbox"), &target_bin).unwrap();
 
     for tool in ["node", "npm", "npx"] {
         symlink("../bin/nbox", shims_dir.join(tool)).unwrap();
@@ -117,15 +118,15 @@ fn shims_work_in_chmod_555_home_concurrently_and_via_sh() {
             let path_env = &path_env;
             scope.spawn(move || {
                 let ver = if i % 2 == 0 { "22.15.1" } else { "24.1.0" };
-                let out = Command::new(home_path.join("shims/node"))
-                    .args(["-e", &format!("task-{i}")])
-                    .current_dir(proj_path)
-                    .env("NBOX_HOME", home_path)
-                    .env("NBOX_VERSION", ver)
-                    .env("NBOX_OFFLINE", "1")
-                    .env("PATH", path_env)
-                    .output()
-                    .unwrap();
+                let out = common::run_output(
+                    Command::new(home_path.join("shims/node"))
+                        .args(["-e", &format!("task-{i}")])
+                        .current_dir(proj_path)
+                        .env("NBOX_HOME", home_path)
+                        .env("NBOX_VERSION", ver)
+                        .env("NBOX_OFFLINE", "1")
+                        .env("PATH", path_env),
+                );
                 assert!(
                     out.status.success(),
                     "thread {i} failed: {}",
@@ -140,15 +141,15 @@ fn shims_work_in_chmod_555_home_concurrently_and_via_sh() {
     });
 
     // Verify via clean `sh -c` invocation and verify npm calling `node` hits the version bin directly.
-    let npm_out = Command::new("sh")
-        .args(["-c", "npm"])
-        .current_dir(&proj_path)
-        .env("NBOX_HOME", &home_path)
-        .env_remove("NBOX_VERSION")
-        .env("NBOX_OFFLINE", "1")
-        .env("PATH", &path_env)
-        .output()
-        .unwrap();
+    let npm_out = common::run_output(
+        Command::new("sh")
+            .args(["-c", "npm"])
+            .current_dir(&proj_path)
+            .env("NBOX_HOME", &home_path)
+            .env_remove("NBOX_VERSION")
+            .env("NBOX_OFFLINE", "1")
+            .env("PATH", &path_env),
+    );
     assert!(
         npm_out.status.success(),
         "npm via sh failed: {}",
@@ -159,15 +160,15 @@ fn shims_work_in_chmod_555_home_concurrently_and_via_sh() {
         "npm:22.15.1:node:22.15.1:--inner\n"
     );
 
-    let runner_out = Command::new("sh")
-        .args(["-c", "npx hello world"])
-        .current_dir(&proj_path)
-        .env("NBOX_HOME", &home_path)
-        .env("NBOX_VERSION", "24")
-        .env("NBOX_OFFLINE", "1")
-        .env("PATH", &path_env)
-        .output()
-        .unwrap();
+    let runner_out = common::run_output(
+        Command::new("sh")
+            .args(["-c", "npx hello world"])
+            .current_dir(&proj_path)
+            .env("NBOX_HOME", &home_path)
+            .env("NBOX_VERSION", "24")
+            .env("NBOX_OFFLINE", "1")
+            .env("PATH", &path_env),
+    );
     assert!(runner_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&runner_out.stdout),
@@ -183,15 +184,15 @@ fn missing_version_offline_returns_127_with_structured_diagnostic() {
 
     let _ro_guard = ReadOnlyGuard::lock(nbox_home.path());
 
-    let out = Command::new(nbox_home.path().join("shims/node"))
-        .arg("-v")
-        .current_dir(project.path())
-        .env("NBOX_HOME", nbox_home.path())
-        .env_remove("NBOX_VERSION")
-        .env("NBOX_OFFLINE", "1")
-        .env("NBOX_FALLBACK", "strict")
-        .output()
-        .unwrap();
+    let out = common::run_output(
+        Command::new(nbox_home.path().join("shims/node"))
+            .arg("-v")
+            .current_dir(project.path())
+            .env("NBOX_HOME", nbox_home.path())
+            .env_remove("NBOX_VERSION")
+            .env("NBOX_OFFLINE", "1")
+            .env("NBOX_FALLBACK", "strict"),
+    );
 
     assert_eq!(out.status.code(), Some(127));
     let stderr = String::from_utf8_lossy(&out.stderr);

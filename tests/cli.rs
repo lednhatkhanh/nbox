@@ -1,5 +1,7 @@
 //! End-to-end CLI tests covering `init`, `install`, `ls`, `default`, `which`, `exec`, `rm`, and `doctor`.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -169,11 +171,11 @@ fn init_which_and_doctor_end_to_end() {
     let shims = home.path().join("shims");
 
     // `nbox init --shell fish`
-    let fish_init = Command::new(NBOX_BIN)
-        .args(["init", "--shell", "fish"])
-        .env("NBOX_HOME", home.path())
-        .output()
-        .unwrap();
+    let fish_init = common::run_output(
+        Command::new(NBOX_BIN)
+            .args(["init", "--shell", "fish"])
+            .env("NBOX_HOME", home.path()),
+    );
     assert!(fish_init.status.success());
     assert_eq!(
         String::from_utf8_lossy(&fish_init.stdout).trim(),
@@ -181,11 +183,11 @@ fn init_which_and_doctor_end_to_end() {
     );
 
     // `nbox init --shell zsh` is idempotent.
-    let zsh_init = Command::new(NBOX_BIN)
-        .args(["init", "--shell", "zsh"])
-        .env("NBOX_HOME", home.path())
-        .output()
-        .unwrap();
+    let zsh_init = common::run_output(
+        Command::new(NBOX_BIN)
+            .args(["init", "--shell", "zsh"])
+            .env("NBOX_HOME", home.path()),
+    );
     assert!(zsh_init.status.success());
     assert_eq!(
         String::from_utf8_lossy(&zsh_init.stdout).trim(),
@@ -207,13 +209,13 @@ fn init_which_and_doctor_end_to_end() {
     fs::write(home.path().join("default"), "22.15.1\n").unwrap();
 
     // `nbox which`
-    let which_out = Command::new(home.path().join("bin/nbox"))
-        .arg("which")
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env_remove("NBOX_VERSION")
-        .output()
-        .unwrap();
+    let which_out = common::run_output(
+        Command::new(home.path().join("bin/nbox"))
+            .arg("which")
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env_remove("NBOX_VERSION"),
+    );
     assert!(which_out.status.success());
     let which_stdout = String::from_utf8_lossy(&which_out.stdout);
     assert!(
@@ -237,12 +239,12 @@ fn init_which_and_doctor_end_to_end() {
         fake_sys.path().display()
     );
 
-    let doc_ok = Command::new(home.path().join("bin/nbox"))
-        .arg("doctor")
-        .env("NBOX_HOME", home.path())
-        .env("PATH", &good_path)
-        .output()
-        .unwrap();
+    let doc_ok = common::run_output(
+        Command::new(home.path().join("bin/nbox"))
+            .arg("doctor")
+            .env("NBOX_HOME", home.path())
+            .env("PATH", &good_path),
+    );
     assert!(
         doc_ok.status.success(),
         "doctor failed unexpectedly:\n{}",
@@ -261,12 +263,12 @@ fn init_which_and_doctor_end_to_end() {
         fake_sys.path().display(),
         shims.display()
     );
-    let doc_bad = Command::new(home.path().join("bin/nbox"))
-        .arg("doctor")
-        .env("NBOX_HOME", home.path())
-        .env("PATH", &bad_path)
-        .output()
-        .unwrap();
+    let doc_bad = common::run_output(
+        Command::new(home.path().join("bin/nbox"))
+            .arg("doctor")
+            .env("NBOX_HOME", home.path())
+            .env("PATH", &bad_path),
+    );
     assert_eq!(doc_bad.status.code(), Some(1));
     let doc_bad_stdout = String::from_utf8_lossy(&doc_bad.stdout);
     assert!(
@@ -280,14 +282,14 @@ fn init_which_and_doctor_end_to_end() {
 }
 
 fn run_nbox(bin: &Path, home: &Path, dist_url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(bin)
-        .args(args)
-        .env("NBOX_HOME", home)
-        .env("NBOX_DIST_URL", dist_url)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env_remove("NBOX_OFFLINE")
-        .output()
-        .unwrap()
+    common::run_output(
+        Command::new(bin)
+            .args(args)
+            .env("NBOX_HOME", home)
+            .env("NBOX_DIST_URL", dist_url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("NBOX_OFFLINE"),
+    )
 }
 
 #[test]
@@ -296,11 +298,11 @@ fn install_ls_default_exec_rm_workflow() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
 
-    let init = Command::new(NBOX_BIN)
-        .arg("init")
-        .env("NBOX_HOME", home.path())
-        .output()
-        .unwrap();
+    let init = common::run_output(
+        Command::new(NBOX_BIN)
+            .arg("init")
+            .env("NBOX_HOME", home.path()),
+    );
     assert!(init.status.success());
 
     let nbox = home.path().join("bin/nbox");
@@ -326,15 +328,15 @@ fn install_ls_default_exec_rm_workflow() {
 
     // `nbox install` with omitted SPEC reads `.node-version` in cwd.
     fs::write(proj.path().join(".node-version"), "22.15.1\n").unwrap();
-    let install_from_file = Command::new(&nbox)
-        .arg("install")
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_DIST_URL", &server.base_url)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env_remove("NBOX_OFFLINE")
-        .output()
-        .unwrap();
+    let install_from_file = common::run_output(
+        Command::new(&nbox)
+            .arg("install")
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_DIST_URL", &server.base_url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("NBOX_OFFLINE"),
+    );
     assert!(
         install_from_file.status.success(),
         "install from .node-version failed: {}",
@@ -361,13 +363,13 @@ fn install_ls_default_exec_rm_workflow() {
     assert!(def_set.status.success());
 
     // `nbox ls` marks active and default.
-    let ls_out = Command::new(&nbox)
-        .arg("ls")
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env_remove("NBOX_VERSION")
-        .output()
-        .unwrap();
+    let ls_out = common::run_output(
+        Command::new(&nbox)
+            .arg("ls")
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env_remove("NBOX_VERSION"),
+    );
     assert!(ls_out.status.success());
     let ls_stdout = String::from_utf8_lossy(&ls_out.stdout);
     assert!(ls_stdout.contains("24.1.0"), "got: {ls_stdout}");
@@ -377,12 +379,12 @@ fn install_ls_default_exec_rm_workflow() {
     );
 
     // `nbox exec 24 -- node --hello` runs 24.1.0 without mutating default.
-    let exec_out = Command::new(&nbox)
-        .args(["exec", "24", "--", "node", "--hello"])
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .output()
-        .unwrap();
+    let exec_out = common::run_output(
+        Command::new(&nbox)
+            .args(["exec", "24", "--", "node", "--hello"])
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path()),
+    );
     assert!(exec_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&exec_out.stdout),
@@ -398,14 +400,14 @@ fn install_ls_default_exec_rm_workflow() {
     assert!(!home.path().join("versions/24.1.0").exists());
 
     // `nbox install 22.15.1` with NBOX_OFFLINE=1 fails.
-    let offline_out = Command::new(&nbox)
-        .args(["install", "22.15.1"])
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_DIST_URL", &server.base_url)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("NBOX_OFFLINE", "1")
-        .output()
-        .unwrap();
+    let offline_out = common::run_output(
+        Command::new(&nbox)
+            .args(["install", "22.15.1"])
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_DIST_URL", &server.base_url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("NBOX_OFFLINE", "1"),
+    );
     assert_eq!(offline_out.status.code(), Some(1));
     let offline_err = String::from_utf8_lossy(&offline_out.stderr);
     assert!(offline_err.contains("NBOX_OFFLINE=1"), "got: {offline_err}");
@@ -417,42 +419,42 @@ fn auto_install_shim_opt_in_and_offline_override() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
 
-    let init = Command::new(NBOX_BIN)
-        .arg("init")
-        .env("NBOX_HOME", home.path())
-        .output()
-        .unwrap();
+    let init = common::run_output(
+        Command::new(NBOX_BIN)
+            .arg("init")
+            .env("NBOX_HOME", home.path()),
+    );
     assert!(init.status.success());
 
     let node_shim = home.path().join("shims/node");
 
     // NBOX_AUTO_INSTALL=1 with NBOX_OFFLINE=1 MUST NOT download or install.
-    let blocked = Command::new(&node_shim)
-        .arg("--test")
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_DIST_URL", &server.base_url)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("NBOX_VERSION", "24.1.0")
-        .env("NBOX_AUTO_INSTALL", "1")
-        .env("NBOX_OFFLINE", "1")
-        .output()
-        .unwrap();
+    let blocked = common::run_output(
+        Command::new(&node_shim)
+            .arg("--test")
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_DIST_URL", &server.base_url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("NBOX_VERSION", "24.1.0")
+            .env("NBOX_AUTO_INSTALL", "1")
+            .env("NBOX_OFFLINE", "1"),
+    );
     assert_eq!(blocked.status.code(), Some(127));
     assert!(!home.path().join("versions/24.1.0").exists());
 
     // NBOX_AUTO_INSTALL=1 when online downloads and executes the missing version.
-    let installed = Command::new(&node_shim)
-        .arg("--auto")
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_DIST_URL", &server.base_url)
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("NBOX_VERSION", "24.1.0")
-        .env("NBOX_AUTO_INSTALL", "1")
-        .env_remove("NBOX_OFFLINE")
-        .output()
-        .unwrap();
+    let installed = common::run_output(
+        Command::new(&node_shim)
+            .arg("--auto")
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_DIST_URL", &server.base_url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("NBOX_VERSION", "24.1.0")
+            .env("NBOX_AUTO_INSTALL", "1")
+            .env_remove("NBOX_OFFLINE"),
+    );
     assert!(
         installed.status.success(),
         "auto install failed: {}",
@@ -470,11 +472,11 @@ fn auto_default_remote_installed_marker_and_partial_default() {
     let server = mock_dist_server();
     let home = TempDir::new().unwrap();
 
-    let init = Command::new(NBOX_BIN)
-        .arg("init")
-        .env("NBOX_HOME", home.path())
-        .output()
-        .unwrap();
+    let init = common::run_output(
+        Command::new(NBOX_BIN)
+            .arg("init")
+            .env("NBOX_HOME", home.path()),
+    );
     assert!(init.status.success());
 
     let nbox = home.path().join("bin/nbox");

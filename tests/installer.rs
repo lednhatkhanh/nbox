@@ -1,5 +1,7 @@
 //! Integration tests for atomic tarball installation, SHA-256 verification, and offline guards.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -269,29 +271,29 @@ fn valid_install_verifies_checksum_extracts_atomically_and_updates_lts_cache() {
     let shims_dir = store.shims_dir();
     fs::create_dir_all(&bin_dir).unwrap();
     fs::create_dir_all(&shims_dir).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_nbox"), store.nbox_bin()).unwrap();
+    symlink(env!("CARGO_BIN_EXE_nbox"), store.nbox_bin()).unwrap();
     symlink("../bin/nbox", shims_dir.join("node")).unwrap();
     symlink("../bin/nbox", shims_dir.join("npx")).unwrap();
 
-    let node_out = Command::new(shims_dir.join("node"))
-        .arg("--check")
-        .env("NBOX_HOME", tmp.path())
-        .env("NBOX_VERSION", "lts/jod")
-        .env("NBOX_OFFLINE", "1")
-        .output()
-        .unwrap();
+    let node_out = common::run_output(
+        Command::new(shims_dir.join("node"))
+            .arg("--check")
+            .env("NBOX_HOME", tmp.path())
+            .env("NBOX_VERSION", "lts/jod")
+            .env("NBOX_OFFLINE", "1"),
+    );
     assert!(node_out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&node_out.stdout),
         "installed:22.15.1:--check\n"
     );
 
-    let npx_out = Command::new(shims_dir.join("npx"))
-        .env("NBOX_HOME", tmp.path())
-        .env("NBOX_VERSION", "22.15.1")
-        .env("NBOX_OFFLINE", "1")
-        .output()
-        .unwrap();
+    let npx_out = common::run_output(
+        Command::new(shims_dir.join("npx"))
+            .env("NBOX_HOME", tmp.path())
+            .env("NBOX_VERSION", "22.15.1")
+            .env("NBOX_OFFLINE", "1"),
+    );
     assert!(npx_out.status.success());
     assert_eq!(String::from_utf8_lossy(&npx_out.stdout), "npx:22.15.1\n");
 

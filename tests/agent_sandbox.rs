@@ -1,6 +1,8 @@
 //! Tests verifying AI coding agent compatibility, strict read-only sandbox operation,
 //! parallel git worktrees, diagnostic contracts, encoding edge cases, and install races.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -80,8 +82,7 @@ fn setup_multi_version_home(versions: &[&str], default: Option<&str>) -> TempDir
     fs::create_dir_all(&shims).unwrap();
 
     let nbox_bin = bin.join("nbox");
-    fs::copy(env!("CARGO_BIN_EXE_nbox"), &nbox_bin).unwrap();
-    fs::set_permissions(&nbox_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(env!("CARGO_BIN_EXE_nbox"), &nbox_bin).unwrap();
 
     for tool in ["node", "npm", "npx"] {
         symlink("../bin/nbox", shims.join(tool)).unwrap();
@@ -129,16 +130,16 @@ fn all_read_only_commands_succeed_under_chmod_555() {
         (vec!["doctor"], "read-only; valid for shims"),
         (vec!["exec", "24", "--", "node"], "node:24.1.0"),
     ] {
-        let out = Command::new(&nbox)
-            .args(&args)
-            .current_dir(proj.path())
-            .env("NBOX_HOME", home.path())
-            .env("PATH", &path_env)
-            .env("NBOX_OFFLINE", "1")
-            .env_remove("NBOX_VERSION")
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
+        let out = common::run_output(
+            Command::new(&nbox)
+                .args(&args)
+                .current_dir(proj.path())
+                .env("NBOX_HOME", home.path())
+                .env("PATH", &path_env)
+                .env("NBOX_OFFLINE", "1")
+                .env_remove("NBOX_VERSION")
+                .stdin(Stdio::null()),
+        );
         assert!(
             out.status.success(),
             "nbox {args:?} failed under read-only home:\nstdout={}\nstderr={}",
@@ -191,14 +192,14 @@ fn parallel_git_worktrees_resolve_distinct_versions_concurrently() {
         for (dir, expected) in &worktrees {
             let home_path = &home_path;
             scope.spawn(move || {
-                let out = Command::new(home_path.join("shims/node"))
-                    .current_dir(dir)
-                    .env("NBOX_HOME", home_path)
-                    .env("NBOX_OFFLINE", "1")
-                    .env_remove("NBOX_VERSION")
-                    .stdin(Stdio::null())
-                    .output()
-                    .unwrap();
+                let out = common::run_output(
+                    Command::new(home_path.join("shims/node"))
+                        .current_dir(dir)
+                        .env("NBOX_HOME", home_path)
+                        .env("NBOX_OFFLINE", "1")
+                        .env_remove("NBOX_VERSION")
+                        .stdin(Stdio::null()),
+                );
                 assert!(
                     out.status.success(),
                     "stderr={}",
@@ -220,14 +221,14 @@ fn shim_works_in_stripped_env_clear_and_preserves_hostile_args() {
     let _ro = ReadOnlyGuard::lock(home.path());
 
     // Minimal stripped environment (no HOME, no PATH, no SHELL, closed stdin).
-    let out = Command::new(home.path().join("shims/node"))
-        .env_clear()
-        .env("NBOX_HOME", home.path())
-        .args(["--help", "--version", "-v", "--", "", "a b", "line1\nline2"])
-        .current_dir(proj.path())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let out = common::run_output(
+        Command::new(home.path().join("shims/node"))
+            .env_clear()
+            .env("NBOX_HOME", home.path())
+            .args(["--help", "--version", "-v", "--", "", "a b", "line1\nline2"])
+            .current_dir(proj.path())
+            .stdin(Stdio::null()),
+    );
 
     assert!(
         out.status.success(),
@@ -245,14 +246,14 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
     let node_shim = home.path().join("shims/node");
 
     // 1. No version configured -> exit 127.
-    let no_ver = Command::new(&node_shim)
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_OFFLINE", "true")
-        .env_remove("NBOX_VERSION")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let no_ver = common::run_output(
+        Command::new(&node_shim)
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_OFFLINE", "true")
+            .env_remove("NBOX_VERSION")
+            .stdin(Stdio::null()),
+    );
     assert_eq!(no_ver.status.code(), Some(127));
     let s1 = String::from_utf8_lossy(&no_ver.stderr);
     assert!(!s1.contains('\x1b'));
@@ -264,64 +265,64 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
 
     // 2. Missing tool binary inside an otherwise installed version -> exit 127.
     fs::remove_file(home.path().join("versions/22.15.1/bin/npx")).unwrap();
-    let missing_tool = Command::new(home.path().join("shims/npx"))
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_VERSION", "22.15.1")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let missing_tool = common::run_output(
+        Command::new(home.path().join("shims/npx"))
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_VERSION", "22.15.1")
+            .stdin(Stdio::null()),
+    );
     assert_eq!(missing_tool.status.code(), Some(127));
     let s2 = String::from_utf8_lossy(&missing_tool.stderr);
     assert!(!s2.contains('\x1b'));
     assert!(s2.contains("tool binary not found"), "got: {s2}");
 
     // 3. Invalid NBOX_FALLBACK -> exit 1.
-    let bad_fb = Command::new(&node_shim)
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_FALLBACK", "yolo")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let bad_fb = common::run_output(
+        Command::new(&node_shim)
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_FALLBACK", "yolo")
+            .stdin(Stdio::null()),
+    );
     assert_eq!(bad_fb.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&bad_fb.stderr).contains('\x1b'));
 
     // 4. Malformed package.json -> exit 1.
     fs::write(proj.path().join("package.json"), "{ invalid json").unwrap();
-    let bad_pkg = Command::new(&node_shim)
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env_remove("NBOX_VERSION")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let bad_pkg = common::run_output(
+        Command::new(&node_shim)
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env_remove("NBOX_VERSION")
+            .stdin(Stdio::null()),
+    );
     assert_eq!(bad_pkg.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&bad_pkg.stderr).contains('\x1b'));
     fs::remove_file(proj.path().join("package.json")).unwrap();
 
     // 5. Invalid `.node-version` -> exit 1.
     fs::write(proj.path().join(".node-version"), "$(touch /tmp/nope)\n").unwrap();
-    let bad_nv = Command::new(&node_shim)
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env_remove("NBOX_VERSION")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let bad_nv = common::run_output(
+        Command::new(&node_shim)
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env_remove("NBOX_VERSION")
+            .stdin(Stdio::null()),
+    );
     assert_eq!(bad_nv.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&bad_nv.stderr).contains('\x1b'));
     fs::remove_file(proj.path().join(".node-version")).unwrap();
 
     // 6. Corrupt lts-cache.json when resolving lts/* -> exit 1.
     fs::write(home.path().join("lts-cache.json"), "{bad").unwrap();
-    let bad_cache = Command::new(&node_shim)
-        .current_dir(proj.path())
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_VERSION", "lts/*")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let bad_cache = common::run_output(
+        Command::new(&node_shim)
+            .current_dir(proj.path())
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_VERSION", "lts/*")
+            .stdin(Stdio::null()),
+    );
     assert_eq!(bad_cache.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&bad_cache.stderr).contains('\x1b'));
 }
@@ -416,16 +417,16 @@ fn offline_true_overrides_auto_install_and_blocks_network() {
     });
 
     let home = setup_multi_version_home(&["22.15.1"], None);
-    let out = Command::new(home.path().join("shims/node"))
-        .env("NBOX_HOME", home.path())
-        .env("NBOX_DIST_URL", format!("http://{addr}"))
-        .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("NBOX_VERSION", "24.1.0")
-        .env("NBOX_AUTO_INSTALL", "1")
-        .env("NBOX_OFFLINE", "true")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let out = common::run_output(
+        Command::new(home.path().join("shims/node"))
+            .env("NBOX_HOME", home.path())
+            .env("NBOX_DIST_URL", format!("http://{addr}"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("NBOX_VERSION", "24.1.0")
+            .env("NBOX_AUTO_INSTALL", "1")
+            .env("NBOX_OFFLINE", "true")
+            .stdin(Stdio::null()),
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
