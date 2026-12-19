@@ -60,4 +60,5 @@ cargo deny check
 ## CI Notes
 
 - `.github/workflows/ci.yml` runs `lint`, `test` (`ubuntu-latest` + `macos-latest`, including release build and smoke test), `msrv` (`1.100`), and `audit` (`cargo-deny`) with `Swatinem/rust-cache@v2` and `actions/checkout@v7`.
+- `.github/workflows/release.yml` triggers on `v*` tags matching `Cargo.toml`, runs `cargo-deny` and tests, builds/smoke-tests `darwin-arm64`, `linux-x64`, and `linux-arm64` release binaries, and publishes `.tar.gz` archives + `SHA256SUMS.txt` to GitHub Releases via `gh release create`.
 - Release builds use `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`.

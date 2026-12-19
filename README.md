@@ -26,7 +26,29 @@ By design, `nbox` does **not**:
 
 ## Install & Upgrade
 
-### Build & Initialize
+### Option 1: Download Prebuilt Binary (GitHub Releases)
+
+Prebuilt archives are published for `darwin-arm64`, `linux-x64`, and `linux-arm64` along with `SHA256SUMS.txt`:
+
+```sh
+VERSION="v0.1.0"
+PLATFORM="darwin-arm64" # or linux-x64 / linux-arm64
+BASE="https://github.com/lednhatkhanh/nbox/releases/download/${VERSION}"
+ARCHIVE="nbox-${VERSION}-${PLATFORM}.tar.gz"
+
+curl -fsSLO "${BASE}/${ARCHIVE}"
+curl -fsSLO "${BASE}/SHA256SUMS.txt"
+
+# Verify checksum (macOS: shasum, Linux: sha256sum)
+grep " ${ARCHIVE}\$" SHA256SUMS.txt | shasum -a 256 -c -
+# grep " ${ARCHIVE}\$" SHA256SUMS.txt | sha256sum -c -
+
+tar -xzf "${ARCHIVE}"
+./nbox init
+rm -f nbox "${ARCHIVE}" SHA256SUMS.txt
+```
+
+### Option 2: Build from Source
 
 ```sh
 git clone https://github.com/lednhatkhanh/nbox.git
@@ -302,6 +324,17 @@ cargo deny check   # requires cargo-deny; enforces deny.toml
 ```
 
 > Note: `tests/installer.rs` and parts of `tests/cli.rs` spin up a local loopback HTTP mock server; `NO_PROXY=127.0.0.1,localhost` prevents HTTP proxy environment variables from intercepting `127.0.0.1`.
+
+### Cutting a Release
+
+Bump `version` in `Cargo.toml` (and commit it), then push a matching `v*` tag:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` verifies the tag matches `Cargo.toml`, runs `cargo-deny` and full tests, builds and smoke-tests stripped release binaries for `darwin-arm64`, `linux-x64`, and `linux-arm64`, and publishes the `.tar.gz` archives plus `SHA256SUMS.txt` to GitHub Releases.
 
 See [SPEC.md](SPEC.md) for the original design specification.
 
