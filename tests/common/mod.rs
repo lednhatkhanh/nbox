@@ -17,17 +17,18 @@ const RETRY_DELAY: Duration = Duration::from_millis(5);
     reason = "shared test helper included in integration test crates via `mod common`"
 )]
 pub fn run_output(cmd: &mut Command) -> Output {
-    for attempt in 0..MAX_ETXTBSY_RETRIES {
+    let mut attempt = 0;
+    loop {
         match cmd.output() {
             Ok(output) => return output,
             Err(err)
                 if err.kind() == ErrorKind::ExecutableFileBusy
                     && attempt + 1 < MAX_ETXTBSY_RETRIES =>
             {
+                attempt += 1;
                 thread::sleep(RETRY_DELAY);
             }
             Err(err) => panic!("failed to execute {cmd:?}: {err}"),
         }
     }
-    unreachable!("loop returns or panics within MAX_ETXTBSY_RETRIES")
 }

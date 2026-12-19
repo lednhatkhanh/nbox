@@ -35,6 +35,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const GLOBAL_TIMEOUT: Duration = Duration::from_secs(300);
 const USER_AGENT: &str = concat!("nbox/", env!("CARGO_PKG_VERSION"));
+const SPECIAL_MODE_BITS: u32 = 0o7000;
+const PERMISSION_MODE_BITS: u32 = 0o777;
 
 /// Supported operating system / CPU architecture pair for official Node.js tarballs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,7 +568,12 @@ fn download_and_hash(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<Stri
                 message: format!("tarball exceeded {MAX_TARBALL_BYTES} byte limit"),
             });
         }
-        let chunk = &buf[..read];
+        let Some(chunk) = buf.get(..read) else {
+            return Err(InstallError::Http {
+                url: url.to_owned(),
+                message: "read count exceeded download buffer".to_owned(),
+            });
+        };
         hasher.update(chunk);
         file.write_all(chunk).map_err(|source| InstallError::Io {
             path: dest.to_path_buf(),
@@ -671,18 +678,20 @@ fn extract_entry<R: Read>(
                     path: target_path.clone(),
                     source,
                 })?;
-            // Strip setuid, setgid, and sticky bits on extracted files.
             let meta = fs::symlink_metadata(&target_path).map_err(|source| InstallError::Io {
                 path: target_path.clone(),
                 source,
             })?;
             let mode = meta.permissions().mode();
-            if mode & 0o7000 != 0 {
-                fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o777))
-                    .map_err(|source| InstallError::Io {
-                        path: target_path,
-                        source,
-                    })?;
+            if mode & SPECIAL_MODE_BITS != 0 {
+                fs::set_permissions(
+                    &target_path,
+                    fs::Permissions::from_mode(mode & PERMISSION_MODE_BITS),
+                )
+                .map_err(|source| InstallError::Io {
+                    path: target_path,
+                    source,
+                })?;
             }
             Ok(new_total)
         }
@@ -836,7 +845,7 @@ fn strip_top_component(raw_path: &Path) -> Result<Option<PathBuf>, InstallError>
         return Ok(None);
     }
     let mut out = PathBuf::new();
-    for part in &normal_components[1..] {
+    for part in normal_components.into_iter().skip(1) {
         out.push(part);
     }
     Ok(Some(out))

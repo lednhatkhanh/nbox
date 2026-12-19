@@ -81,12 +81,10 @@ fn build_fixture() -> (TempDir, TempDir) {
     for ver in ["22.15.1", "24.1.0"] {
         let vbin = nbox_home.path().join("versions").join(ver).join("bin");
         fs::create_dir_all(&vbin).unwrap();
-        // node stub prints version + args so we can verify exact argument passthrough.
         write_stub(
             &vbin.join("node"),
             &format!("#!/bin/sh\nprintf 'node:{ver}:%s\\n' \"$*\"\n"),
         );
-        // npm stub invokes `node` directly to prove PATH prepend prevents recursive shim re-entry.
         write_stub(
             &vbin.join("npm"),
             &format!("#!/bin/sh\nprintf 'npm:{ver}:%s\\n' \"$(node --inner)\"\n"),
@@ -140,7 +138,6 @@ fn shims_work_in_chmod_555_home_concurrently_and_via_sh() {
         }
     });
 
-    // Verify via clean `sh -c` invocation and verify npm calling `node` hits the version bin directly.
     let npm_out = common::run_output(
         Command::new("sh")
             .args(["-c", "npm"])

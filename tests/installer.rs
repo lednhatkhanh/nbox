@@ -54,7 +54,10 @@ impl MockServer {
                             continue;
                         }
                         count_clone.fetch_add(1, Ordering::Relaxed);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some(raw_req) = buf.get(..n) else {
+                            continue;
+                        };
+                        let req = String::from_utf8_lossy(raw_req);
                         let path = req
                             .lines()
                             .next()
@@ -158,10 +161,12 @@ fn build_traversal_tarball(version: &str, platform: TargetPlatform) -> Vec<u8> {
         header.set_entry_type(EntryType::Regular);
         header.set_size(4);
         header.set_mode(0o644);
-        // Set raw path containing `..` directly in the GNU header.
         let mut path_buf = [0_u8; 100];
         let raw_name = format!("{top}/../escaped.txt");
-        path_buf[..raw_name.len()].copy_from_slice(raw_name.as_bytes());
+        path_buf
+            .get_mut(..raw_name.len())
+            .unwrap()
+            .copy_from_slice(raw_name.as_bytes());
         header.as_gnu_mut().unwrap().name = path_buf;
         header.set_cksum();
         tar.append(&header, &b"evil"[..]).unwrap();
@@ -253,20 +258,17 @@ fn valid_install_verifies_checksum_extracts_atomically_and_updates_lts_cache() {
     let store = Store::new(tmp.path().to_path_buf());
     let config = InstallConfig::new(&server.base_url, platform, OfflineMode::Online);
 
-    // Install via `lts/*` which resolves to 22.15.1 (Jod), NOT 24.1.0.
     let spec = VersionSpec::parse("lts/*").unwrap();
     let outcome = install_spec(&store, &spec, &config).unwrap();
     assert_eq!(outcome.version().to_string(), "22.15.1");
     assert!(matches!(outcome, InstallOutcome::Installed(_)));
     assert_no_tmp_entries(&store);
 
-    // Verify LTS cache was persisted.
     let cache = store.read_lts_cache().unwrap().unwrap();
     assert_eq!(cache.major_for_codename("jod"), Some(22));
     assert_eq!(cache.major_for_codename("iron"), Some(20));
     assert_eq!(cache.latest_lts_major(), Some(22));
 
-    // Verify installed binary and symlink execute cleanly via the nbox shim.
     let bin_dir = store.bin_dir();
     let shims_dir = store.shims_dir();
     fs::create_dir_all(&bin_dir).unwrap();
@@ -297,7 +299,6 @@ fn valid_install_verifies_checksum_extracts_atomically_and_updates_lts_cache() {
     assert!(npx_out.status.success());
     assert_eq!(String::from_utf8_lossy(&npx_out.stdout), "npx:22.15.1\n");
 
-    // Re-installing the same version is idempotent and does not re-download.
     let requests_before = server.requests();
     let second = install_spec(&store, &VersionSpec::parse("22.15.1").unwrap(), &config).unwrap();
     assert!(matches!(second, InstallOutcome::AlreadyInstalled(_)));

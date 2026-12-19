@@ -51,7 +51,10 @@ impl MockServer {
                         if n == 0 {
                             continue;
                         }
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some(raw_req) = buf.get(..n) else {
+                            continue;
+                        };
+                        let req = String::from_utf8_lossy(raw_req);
                         let path = req
                             .lines()
                             .next()
@@ -170,7 +173,6 @@ fn init_which_and_doctor_end_to_end() {
     let proj = TempDir::new().unwrap();
     let shims = home.path().join("shims");
 
-    // `nbox init --shell fish`
     let fish_init = common::run_output(
         Command::new(NBOX_BIN)
             .args(["init", "--shell", "fish"])
@@ -182,7 +184,6 @@ fn init_which_and_doctor_end_to_end() {
         format!("set -gx PATH \"{}\" $PATH", shims.display())
     );
 
-    // `nbox init --shell zsh` is idempotent.
     let zsh_init = common::run_output(
         Command::new(NBOX_BIN)
             .args(["init", "--shell", "zsh"])
@@ -202,13 +203,11 @@ fn init_which_and_doctor_end_to_end() {
         );
     }
 
-    // Install a stub version manually for offline doctor + which check.
     let vbin = home.path().join("versions/22.15.1/bin");
     fs::create_dir_all(&vbin).unwrap();
     write_exec_stub(&vbin.join("node"), "#!/bin/sh\necho 22.15.1\n");
     fs::write(home.path().join("default"), "22.15.1\n").unwrap();
 
-    // `nbox which`
     let which_out = common::run_output(
         Command::new(home.path().join("bin/nbox"))
             .arg("which")
@@ -230,7 +229,6 @@ fn init_which_and_doctor_end_to_end() {
         "got: {which_stdout}"
     );
 
-    // `nbox doctor` passes when shims precede competing node.
     let fake_sys = TempDir::new().unwrap();
     write_exec_stub(&fake_sys.path().join("node"), "#!/bin/sh\necho system\n");
     let good_path = format!(
@@ -257,7 +255,6 @@ fn init_which_and_doctor_end_to_end() {
     );
     assert!(doc_ok_stdout.contains("status: ok"), "got: {doc_ok_stdout}");
 
-    // `nbox doctor` fails when competing node precedes shims.
     let bad_path = format!(
         "{}:{}:/usr/bin:/bin",
         fake_sys.path().display(),
@@ -307,7 +304,6 @@ fn install_ls_default_exec_rm_workflow() {
 
     let nbox = home.path().join("bin/nbox");
 
-    // `nbox ls --remote --lts`
     let remote_lts = run_nbox(
         &nbox,
         home.path(),
@@ -326,7 +322,6 @@ fn install_ls_default_exec_rm_workflow() {
     );
     assert!(!remote_out.contains("24.1.0"), "got: {remote_out}");
 
-    // `nbox install` with omitted SPEC reads `.node-version` in cwd.
     fs::write(proj.path().join(".node-version"), "22.15.1\n").unwrap();
     let install_from_file = common::run_output(
         Command::new(&nbox)
@@ -345,7 +340,6 @@ fn install_ls_default_exec_rm_workflow() {
     assert!(home.path().join("versions/22.15.1/bin/node").is_file());
     fs::remove_file(proj.path().join(".node-version")).unwrap();
 
-    // `nbox install 24`
     let out = run_nbox(&nbox, home.path(), &server.base_url, &["install", "24"]);
     assert!(
         out.status.success(),
@@ -353,7 +347,6 @@ fn install_ls_default_exec_rm_workflow() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // `nbox default 22.15.1`
     let def_set = run_nbox(
         &nbox,
         home.path(),
@@ -362,7 +355,6 @@ fn install_ls_default_exec_rm_workflow() {
     );
     assert!(def_set.status.success());
 
-    // `nbox ls` marks active and default.
     let ls_out = common::run_output(
         Command::new(&nbox)
             .arg("ls")
@@ -378,7 +370,6 @@ fn install_ls_default_exec_rm_workflow() {
         "got: {ls_stdout}"
     );
 
-    // `nbox exec 24 -- node --hello` runs 24.1.0 without mutating default.
     let exec_out = common::run_output(
         Command::new(&nbox)
             .args(["exec", "24", "--", "node", "--hello"])
@@ -394,12 +385,10 @@ fn install_ls_default_exec_rm_workflow() {
     let def_get = run_nbox(&nbox, home.path(), &server.base_url, &["default"]);
     assert_eq!(String::from_utf8_lossy(&def_get.stdout).trim(), "22.15.1");
 
-    // `nbox rm 24.1.0`
     let rm_out = run_nbox(&nbox, home.path(), &server.base_url, &["rm", "24.1.0"]);
     assert!(rm_out.status.success());
     assert!(!home.path().join("versions/24.1.0").exists());
 
-    // `nbox install 22.15.1` with NBOX_OFFLINE=1 fails.
     let offline_out = common::run_output(
         Command::new(&nbox)
             .args(["install", "22.15.1"])
@@ -428,7 +417,6 @@ fn auto_install_shim_opt_in_and_offline_override() {
 
     let node_shim = home.path().join("shims/node");
 
-    // NBOX_AUTO_INSTALL=1 with NBOX_OFFLINE=1 MUST NOT download or install.
     let blocked = common::run_output(
         Command::new(&node_shim)
             .arg("--test")
@@ -443,7 +431,6 @@ fn auto_install_shim_opt_in_and_offline_override() {
     assert_eq!(blocked.status.code(), Some(127));
     assert!(!home.path().join("versions/24.1.0").exists());
 
-    // NBOX_AUTO_INSTALL=1 when online downloads and executes the missing version.
     let installed = common::run_output(
         Command::new(&node_shim)
             .arg("--auto")
@@ -481,7 +468,6 @@ fn auto_default_remote_installed_marker_and_partial_default() {
 
     let nbox = home.path().join("bin/nbox");
 
-    // First install auto-sets default.
     let first = run_nbox(
         &nbox,
         home.path(),
@@ -501,7 +487,6 @@ fn auto_default_remote_installed_marker_and_partial_default() {
         "22.15.1"
     );
 
-    // Second install must NOT overwrite existing default.
     let second = run_nbox(&nbox, home.path(), &server.base_url, &["install", "24"]);
     assert!(second.status.success());
     assert_eq!(
@@ -511,7 +496,6 @@ fn auto_default_remote_installed_marker_and_partial_default() {
         "22.15.1"
     );
 
-    // `nbox ls --remote` marks locally installed releases with `[installed]`.
     let remote = run_nbox(&nbox, home.path(), &server.base_url, &["ls", "--remote"]);
     let remote_out = String::from_utf8_lossy(&remote.stdout);
     assert!(
@@ -527,7 +511,6 @@ fn auto_default_remote_installed_marker_and_partial_default() {
         "got: {remote_out}"
     );
 
-    // `nbox default 24` resolves partial spec to canonical installed version.
     let def_24 = run_nbox(&nbox, home.path(), &server.base_url, &["default", "24"]);
     assert!(def_24.status.success());
     assert_eq!(
@@ -537,7 +520,6 @@ fn auto_default_remote_installed_marker_and_partial_default() {
         "24.1.0"
     );
 
-    // `nbox default` rejects partial spec with no matching installed version.
     let def_missing = run_nbox(&nbox, home.path(), &server.base_url, &["default", "22.14"]);
     assert_eq!(def_missing.status.code(), Some(1));
 }

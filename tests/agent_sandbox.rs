@@ -220,7 +220,6 @@ fn shim_works_in_stripped_env_clear_and_preserves_hostile_args() {
     let proj = TempDir::new().unwrap();
     let _ro = ReadOnlyGuard::lock(home.path());
 
-    // Minimal stripped environment (no HOME, no PATH, no SHELL, closed stdin).
     let out = common::run_output(
         Command::new(home.path().join("shims/node"))
             .env_clear()
@@ -245,7 +244,6 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
     let proj = TempDir::new().unwrap();
     let node_shim = home.path().join("shims/node");
 
-    // 1. No version configured -> exit 127.
     let no_ver = common::run_output(
         Command::new(&node_shim)
             .current_dir(proj.path())
@@ -263,7 +261,6 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
         "got: {s1}"
     );
 
-    // 2. Missing tool binary inside an otherwise installed version -> exit 127.
     fs::remove_file(home.path().join("versions/22.15.1/bin/npx")).unwrap();
     let missing_tool = common::run_output(
         Command::new(home.path().join("shims/npx"))
@@ -277,7 +274,6 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
     assert!(!s2.contains('\x1b'));
     assert!(s2.contains("tool binary not found"), "got: {s2}");
 
-    // 3. Invalid NBOX_FALLBACK -> exit 1.
     let bad_fb = common::run_output(
         Command::new(&node_shim)
             .current_dir(proj.path())
@@ -288,7 +284,6 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
     assert_eq!(bad_fb.status.code(), Some(1));
     assert!(!String::from_utf8_lossy(&bad_fb.stderr).contains('\x1b'));
 
-    // 4. Malformed package.json -> exit 1.
     fs::write(proj.path().join("package.json"), "{ invalid json").unwrap();
     let bad_pkg = common::run_output(
         Command::new(&node_shim)
@@ -301,7 +296,6 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
     assert!(!String::from_utf8_lossy(&bad_pkg.stderr).contains('\x1b'));
     fs::remove_file(proj.path().join("package.json")).unwrap();
 
-    // 5. Invalid `.node-version` -> exit 1.
     fs::write(proj.path().join(".node-version"), "$(touch /tmp/nope)\n").unwrap();
     let bad_nv = common::run_output(
         Command::new(&node_shim)
@@ -314,7 +308,6 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
     assert!(!String::from_utf8_lossy(&bad_nv.stderr).contains('\x1b'));
     fs::remove_file(proj.path().join(".node-version")).unwrap();
 
-    // 6. Corrupt lts-cache.json when resolving lts/* -> exit 1.
     fs::write(home.path().join("lts-cache.json"), "{bad").unwrap();
     let bad_cache = common::run_output(
         Command::new(&node_shim)
@@ -328,12 +321,59 @@ fn non_tty_diagnostics_have_zero_ansi_and_correct_exit_codes() {
 }
 
 #[test]
+fn cli_reports_corrupt_cache_invalid_utf8_env_and_bad_flags_cleanly() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let home = setup_multi_version_home(&["22.15.1"], Some("22.15.1"));
+    let nbox = home.path().join("bin/nbox");
+    let node_shim = home.path().join("shims/node");
+
+    fs::write(home.path().join("lts-cache.json"), "{corrupt").unwrap();
+    let bad_default = common::run_output(
+        Command::new(&nbox)
+            .args(["default", "lts/*"])
+            .env("NBOX_HOME", home.path())
+            .stdin(Stdio::null()),
+    );
+    assert_eq!(bad_default.status.code(), Some(1));
+    let def_err = String::from_utf8_lossy(&bad_default.stderr);
+    assert!(!def_err.contains('\x1b'));
+    assert!(
+        def_err.contains("failed to parse lts cache"),
+        "got: {def_err}"
+    );
+
+    let non_utf8 = OsStr::from_bytes(b"\xff\xfe");
+    for var in ["NBOX_FALLBACK", "NBOX_OFFLINE"] {
+        let out = common::run_output(
+            Command::new(&node_shim)
+                .env("NBOX_HOME", home.path())
+                .env(var, non_utf8)
+                .stdin(Stdio::null()),
+        );
+        assert_eq!(out.status.code(), Some(1), "var={var}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains('\x1b'));
+        assert!(err.contains("not valid UTF-8"), "var={var}, got: {err}");
+    }
+
+    let bad_flag = common::run_output(
+        Command::new(&nbox)
+            .arg("--definitely-unknown-flag")
+            .env("NBOX_HOME", home.path())
+            .stdin(Stdio::null()),
+    );
+    assert_eq!(bad_flag.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&bad_flag.stderr).contains('\x1b'));
+}
+
+#[test]
 fn handles_utf8_bom_crlf_and_skips_incomplete_version_dirs() {
     let home = setup_multi_version_home(&["22.15.1", "24.1.0"], None);
     let store = Store::new(home.path().to_path_buf());
     let proj = TempDir::new().unwrap();
 
-    // Incomplete version directory without bin/node must be ignored!
     fs::create_dir_all(home.path().join("versions/24.9.9/bin")).unwrap();
     let installed: Vec<String> = store
         .installed_versions()
@@ -343,7 +383,6 @@ fn handles_utf8_bom_crlf_and_skips_incomplete_version_dirs() {
         .collect();
     assert_eq!(installed, vec!["24.1.0", "22.15.1"]);
 
-    // UTF-8 BOM + CRLF in default, .node-version, .nvmrc, and package.json.
     fs::write(home.path().join("default"), "\u{feff}22.15.1\r\n").unwrap();
     let res = resolve_local(&store, proj.path(), &ResolveEnv::default()).unwrap();
     assert_eq!(res.version.to_string(), "22.15.1");
@@ -368,7 +407,6 @@ fn handles_utf8_bom_crlf_and_skips_incomplete_version_dirs() {
     let res = resolve_local(&store, proj.path(), &ResolveEnv::default()).unwrap();
     assert_eq!(res.version.to_string(), "24.1.0");
 
-    // Fallback edge cases: minor must not cross major boundary; any skips missing default.
     fs::write(proj.path().join(".node-version"), "20.10.0\n").unwrap();
     let minor_err = resolve_local(
         &store,
@@ -456,7 +494,10 @@ fn start_race_server(
                     if n == 0 {
                         continue;
                     }
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let Some(raw_req) = buf.get(..n) else {
+                        continue;
+                    };
+                    let req = String::from_utf8_lossy(raw_req);
                     let path = req
                         .lines()
                         .next()

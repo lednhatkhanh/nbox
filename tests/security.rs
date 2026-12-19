@@ -58,7 +58,10 @@ impl MockServer {
                         if n == 0 {
                             continue;
                         }
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let Some(raw_req) = buf.get(..n) else {
+                            continue;
+                        };
+                        let req = String::from_utf8_lossy(raw_req);
                         let path = req
                             .lines()
                             .next()
@@ -139,11 +142,17 @@ fn append_raw_path_entry<W: Write>(
     header.set_size(content.len() as u64);
     header.set_mode(mode);
     let mut name_buf = [0_u8; 100];
-    name_buf[..raw_name.len()].copy_from_slice(raw_name.as_bytes());
+    name_buf
+        .get_mut(..raw_name.len())
+        .unwrap()
+        .copy_from_slice(raw_name.as_bytes());
     header.as_gnu_mut().unwrap().name = name_buf;
     if let Some(link) = link_name {
         let mut link_buf = [0_u8; 100];
-        link_buf[..link.len()].copy_from_slice(link.as_bytes());
+        link_buf
+            .get_mut(..link.len())
+            .unwrap()
+            .copy_from_slice(link.as_bytes());
         header.as_gnu_mut().unwrap().linkname = link_buf;
     }
     header.set_cksum();
@@ -213,7 +222,6 @@ fn expect_unsafe_tarball(label: &str, tarball: Vec<u8>) {
 
 #[test]
 fn rejects_symlink_chain_and_ancestor_symlink_zip_slip() {
-    // 1. Writing a regular file through an earlier symlink directory.
     let write_through_link = make_tarball(|tar, top| {
         append_regular(tar, &format!("{top}/bin/node"), b"#!/bin/sh\n", 0o755);
         append_raw_path_entry(
@@ -228,7 +236,6 @@ fn rejects_symlink_chain_and_ancestor_symlink_zip_slip() {
     });
     expect_unsafe_tarball("write_through_ancestor_symlink", write_through_link);
 
-    // 2. Chained symlinks where second symlink lives under first symlink.
     let symlink_chain = make_tarball(|tar, top| {
         append_regular(tar, &format!("{top}/bin/node"), b"#!/bin/sh\n", 0o755);
         append_raw_path_entry(
@@ -250,7 +257,6 @@ fn rejects_symlink_chain_and_ancestor_symlink_zip_slip() {
     });
     expect_unsafe_tarball("symlink_chain", symlink_chain);
 
-    // 3. Regular file overwriting an existing symlink at the same path.
     let overwrite_symlink = make_tarball(|tar, top| {
         append_raw_path_entry(
             tar,
@@ -454,7 +460,7 @@ fn fetch_index_ignores_non_canonical_and_traversal_versions() {
 
     let releases = fetch_index(&config).unwrap();
     assert_eq!(releases.len(), 1);
-    assert_eq!(releases[0].version.to_string(), "22.15.1");
+    assert_eq!(releases.first().unwrap().version.to_string(), "22.15.1");
 }
 
 #[test]

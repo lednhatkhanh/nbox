@@ -1,6 +1,5 @@
 //! TTY-aware, agent-friendly error diagnostic formatting.
 
-use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
 
 use node_semver::Version;
@@ -110,15 +109,14 @@ fn format_version_not_installed(
             "nbox: node {} (from {}) is not installed (installed: {installed_list}). {hint}",
             request.raw, request.source
         ),
-        OutputMode::Plain => {
-            let mut out = String::new();
-            let _ = writeln!(out, "nbox: error: node version not installed");
-            let _ = writeln!(out, "requested: {} (from {})", request.raw, request.source);
-            let _ = writeln!(out, "installed: {installed_list}");
-            let _ = writeln!(out, "policy: offline={offline} fallback={fallback}");
-            let _ = write!(out, "hint: {hint}");
-            out
-        }
+        OutputMode::Plain => format!(
+            "nbox: error: node version not installed\n\
+             requested: {} (from {})\n\
+             installed: {installed_list}\n\
+             policy: offline={offline} fallback={fallback}\n\
+             hint: {hint}",
+            request.raw, request.source
+        ),
     }
 }
 
@@ -129,26 +127,25 @@ fn format_no_version_configured(
     mode: OutputMode,
 ) -> String {
     let installed_list = format_installed_list(installed);
-    let hint = if installed.is_empty() {
-        "run `nbox install lts/*` on host to install a Node.js version".to_owned()
-    } else {
-        format!(
-            "run `nbox default {}` or set NBOX_VERSION",
-            format_version(&installed[0])
-        )
-    };
+    let hint = installed.first().map_or_else(
+        || "run `nbox install lts/*` on host to install a Node.js version".to_owned(),
+        |latest| {
+            format!(
+                "run `nbox default {}` or set NBOX_VERSION",
+                format_version(latest)
+            )
+        },
+    );
     match mode {
         OutputMode::Tty => {
             format!("nbox: no node version configured (installed: {installed_list}). {hint}")
         }
-        OutputMode::Plain => {
-            let mut out = String::new();
-            let _ = writeln!(out, "nbox: error: no node version configured");
-            let _ = writeln!(out, "installed: {installed_list}");
-            let _ = writeln!(out, "policy: offline={offline} fallback={fallback}");
-            let _ = write!(out, "hint: {hint}");
-            out
-        }
+        OutputMode::Plain => format!(
+            "nbox: error: no node version configured\n\
+             installed: {installed_list}\n\
+             policy: offline={offline} fallback={fallback}\n\
+             hint: {hint}"
+        ),
     }
 }
 
@@ -171,6 +168,7 @@ pub const fn exit_code_for_resolve_error(err: &ResolveError) -> u8 {
             EXIT_NOT_FOUND
         }
         ResolveError::Store(_)
+        | ResolveError::InvalidEnvVar { .. }
         | ResolveError::InvalidFallbackPolicy { .. }
         | ResolveError::InvalidSpec { .. }
         | ResolveError::InvalidSourceSpec { .. }

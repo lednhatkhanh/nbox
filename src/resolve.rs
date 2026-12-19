@@ -133,23 +133,22 @@ impl ResolveEnv {
     /// Returns [`ResolveError::InvalidFallbackPolicy`] if `NBOX_FALLBACK` contains an
     /// unrecognized value.
     pub fn from_process_env() -> Result<Self, ResolveError> {
-        let nbox_version = env::var(NBOX_VERSION_ENV)
-            .ok()
+        let nbox_version = read_optional_env(NBOX_VERSION_ENV)?
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let offline = if offline_flag_is_set(NBOX_OFFLINE_ENV) {
+        let offline = if read_offline_flag(NBOX_OFFLINE_ENV)? {
             OfflineMode::Offline
         } else {
             OfflineMode::Online
         };
 
-        let fallback = match env::var(NBOX_FALLBACK_ENV) {
-            Ok(val) if !val.trim().is_empty() => val.parse()?,
+        let fallback = match read_optional_env(NBOX_FALLBACK_ENV)? {
+            Some(val) if !val.trim().is_empty() => val.parse()?,
             _ => FallbackPolicy::Strict,
         };
 
-        let auto_install = if offline.is_offline() || !env_flag_is_set(NBOX_AUTO_INSTALL_ENV) {
+        let auto_install = if offline.is_offline() || !read_bool_flag(NBOX_AUTO_INSTALL_ENV)? {
             AutoInstall::Disabled
         } else {
             AutoInstall::Enabled
@@ -169,12 +168,21 @@ impl ResolveEnv {
     }
 }
 
-fn env_flag_is_set(name: &str) -> bool {
-    matches!(env::var(name).ok().as_deref().map(str::trim), Some("1"))
+fn read_optional_env(name: &'static str) -> Result<Option<String>, ResolveError> {
+    match env::var(name) {
+        Ok(val) => Ok(Some(val)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(ResolveError::InvalidEnvVar { name }),
+    }
 }
 
-fn offline_flag_is_set(name: &str) -> bool {
-    env::var(name).is_ok_and(|val| matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+fn read_bool_flag(name: &'static str) -> Result<bool, ResolveError> {
+    Ok(read_optional_env(name)?.is_some_and(|val| val.trim() == "1"))
+}
+
+fn read_offline_flag(name: &'static str) -> Result<bool, ResolveError> {
+    Ok(read_optional_env(name)?
+        .is_some_and(|val| matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true")))
 }
 
 /// Parsed representation of a Node.js version selector.
@@ -352,6 +360,13 @@ pub enum ResolveError {
     #[error(transparent)]
     Store(#[from] StoreError),
 
+    /// An environment variable contained non-UTF-8 data.
+    #[error("environment variable {name} is not valid UTF-8")]
+    InvalidEnvVar {
+        /// Environment variable name.
+        name: &'static str,
+    },
+
     /// `NBOX_FALLBACK` was set to an unrecognized policy name.
     #[error("invalid NBOX_FALLBACK value `{value}` (expected strict, minor, major, or any)")]
     InvalidFallbackPolicy {
@@ -500,7 +515,6 @@ pub fn resolve_local(
         });
     };
 
-    // Fast path: exact pin already installed skips enumerating `$NBOX_HOME/versions`.
     if let VersionSpec::Exact(target) = &request.spec
         && store.is_installed(target)
     {
@@ -631,11 +645,10 @@ fn parse_for_source(raw: &str, source: &ResolutionSource) -> Result<VersionSpec,
 
 fn match_direct(
     spec: &VersionSpec,
-    installed: &[Version],
+    installed_desc: &[Version],
     lts_cache: Option<&LtsCache>,
 ) -> Option<Version> {
-    // `installed` is sorted descending, so the first match is always the highest.
-    installed
+    installed_desc
         .iter()
         .find(|candidate| spec.matches(candidate, lts_cache))
         .cloned()

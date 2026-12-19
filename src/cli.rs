@@ -3,7 +3,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -95,7 +95,20 @@ enum Commands {
 /// Runs the `nbox` CLI using process arguments.
 pub fn run() -> ExitCode {
     let mode = OutputMode::from_stderr();
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            let mut stream = if err.use_stderr() {
+                io::stderr().lock()
+            } else {
+                let mut stdout = io::stdout().lock();
+                let _ = write!(stdout, "{err}");
+                return ExitCode::SUCCESS;
+            };
+            let _ = write!(stream, "{err}");
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
+        }
+    };
 
     let store = match Store::from_env() {
         Ok(store) => store,
@@ -268,14 +281,32 @@ fn cmd_install(store: &Store, raw_spec: Option<&str>, mode: OutputMode) -> ExitC
     };
 
     match install_spec(store, &spec, &config) {
-        Ok(InstallOutcome::Installed(version)) => {
-            if matches!(store.read_default(), Ok(None)) && store.write_default(&version).is_ok() {
-                println!("installed v{} (set as default)", format_version(&version));
-            } else {
+        Ok(InstallOutcome::Installed(version)) => match store.read_default() {
+            Ok(None) => match store.write_default(&version) {
+                Ok(()) => {
+                    println!("installed v{} (set as default)", format_version(&version));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    println!("installed v{}", format_version(&version));
+                    emit_stderr(&format!(
+                        "nbox: warning: failed to set default version: {err}"
+                    ));
+                    ExitCode::SUCCESS
+                }
+            },
+            Ok(Some(_)) => {
                 println!("installed v{}", format_version(&version));
+                ExitCode::SUCCESS
             }
-            ExitCode::SUCCESS
-        }
+            Err(err) => {
+                println!("installed v{}", format_version(&version));
+                emit_stderr(&format!(
+                    "nbox: warning: failed to read default file: {err}"
+                ));
+                ExitCode::SUCCESS
+            }
+        },
         Ok(InstallOutcome::AlreadyInstalled(version)) => {
             println!("v{} is already installed", format_version(&version));
             ExitCode::SUCCESS
@@ -311,7 +342,13 @@ fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: Outpu
                 return ExitCode::from(EXIT_GENERAL_ERROR);
             }
         };
-        let installed = store.installed_versions().unwrap_or_default();
+        let installed = match store.installed_versions() {
+            Ok(versions) => versions,
+            Err(err) => {
+                emit_stderr(&format_general_error(&err.to_string(), mode));
+                return ExitCode::from(EXIT_GENERAL_ERROR);
+            }
+        };
         let filtered = releases
             .iter()
             .filter(|r| !lts_only || r.lts.is_some())
@@ -348,11 +385,13 @@ fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: Outpu
         .ok()
         .and_then(|cwd| resolve_local(store, &cwd, &resolve_env).ok())
         .map(|resolved| resolved.version);
-    let default_version = store
-        .read_default()
-        .ok()
-        .flatten()
-        .and_then(|raw| parse_canonical_version(strip_v(&raw)).ok());
+    let default_version = match store.read_default() {
+        Ok(raw) => raw.and_then(|s| parse_canonical_version(strip_v(&s)).ok()),
+        Err(err) => {
+            emit_stderr(&format_general_error(&err.to_string(), mode));
+            return ExitCode::from(EXIT_GENERAL_ERROR);
+        }
+    };
 
     for ver in installed {
         let mut tags = Vec::new();
@@ -380,13 +419,11 @@ fn cmd_rm(store: &Store, raw_version: &str, mode: OutputMode) -> ExitCode {
         }
     };
 
-    let was_default = store
-        .read_default()
-        .ok()
-        .flatten()
-        .and_then(|raw| parse_canonical_version(strip_v(&raw)).ok())
-        .as_ref()
-        == Some(&version);
+    let default_state = store.read_default();
+    let was_default = matches!(
+        &default_state,
+        Ok(Some(raw)) if parse_canonical_version(strip_v(raw)).as_ref().ok() == Some(&version)
+    );
 
     if let Err(err) = store.remove_version(&version) {
         emit_stderr(&format_general_error(&err.to_string(), mode));
@@ -394,12 +431,16 @@ fn cmd_rm(store: &Store, raw_version: &str, mode: OutputMode) -> ExitCode {
     }
 
     println!("removed v{}", format_version(&version));
-    if was_default {
-        emit_stderr(&format!(
+    match default_state {
+        Ok(_) if was_default => emit_stderr(&format!(
             "nbox: warning: removed version {} is still configured in {}",
             format_version(&version),
             store.default_file().display()
-        ));
+        )),
+        Err(err) => emit_stderr(&format!(
+            "nbox: warning: could not verify default file: {err}"
+        )),
+        Ok(_) => {}
     }
     ExitCode::SUCCESS
 }
@@ -421,9 +462,13 @@ fn cmd_default(store: &Store, raw_version: Option<&str>, mode: OutputMode) -> Ex
             }
         };
         let lts_cache = match &spec {
-            VersionSpec::LtsLatest | VersionSpec::LtsCodename(_) => {
-                store.read_lts_cache().ok().flatten()
-            }
+            VersionSpec::LtsLatest | VersionSpec::LtsCodename(_) => match store.read_lts_cache() {
+                Ok(cache) => cache,
+                Err(err) => {
+                    emit_stderr(&format_general_error(&err.to_string(), mode));
+                    return ExitCode::from(EXIT_GENERAL_ERROR);
+                }
+            },
             _ => None,
         };
         let Some(version) = installed
