@@ -141,11 +141,10 @@ fn cmd_init(store: &Store, shell: Option<ShellKind>, mode: OutputMode) -> ExitCo
     }
 
     let shims_dir = store.shims_dir();
+    let escaped = escape_double_quoted(&shims_dir.display().to_string());
     let export_line = match shell.unwrap_or_else(detect_shell) {
-        ShellKind::Fish => format!("set -gx PATH \"{}\" $PATH", shims_dir.display()),
-        ShellKind::Bash | ShellKind::Zsh => {
-            format!("export PATH=\"{}:$PATH\"", shims_dir.display())
-        }
+        ShellKind::Fish => format!("set -gx PATH \"{escaped}\" $PATH"),
+        ShellKind::Bash | ShellKind::Zsh => format!("export PATH=\"{escaped}:$PATH\""),
     };
     println!("{export_line}");
     ExitCode::SUCCESS
@@ -270,7 +269,11 @@ fn cmd_install(store: &Store, raw_spec: Option<&str>, mode: OutputMode) -> ExitC
 
     match install_spec(store, &spec, &config) {
         Ok(InstallOutcome::Installed(version)) => {
-            println!("installed v{}", format_version(&version));
+            if matches!(store.read_default(), Ok(None)) && store.write_default(&version).is_ok() {
+                println!("installed v{} (set as default)", format_version(&version));
+            } else {
+                println!("installed v{}", format_version(&version));
+            }
             ExitCode::SUCCESS
         }
         Ok(InstallOutcome::AlreadyInstalled(version)) => {
@@ -308,14 +311,22 @@ fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: Outpu
                 return ExitCode::from(EXIT_GENERAL_ERROR);
             }
         };
+        let installed = store.installed_versions().unwrap_or_default();
         let filtered = releases
             .iter()
             .filter(|r| !lts_only || r.lts.is_some())
             .take(limit);
         for release in filtered {
+            let suffix = if installed.contains(&release.version) {
+                " [installed]"
+            } else {
+                ""
+            };
             match &release.lts {
-                Some(name) => println!("{} (LTS: {name})", format_version(&release.version)),
-                None => println!("{}", format_version(&release.version)),
+                Some(name) => {
+                    println!("{} (LTS: {name}){suffix}", format_version(&release.version));
+                }
+                None => println!("{}{suffix}", format_version(&release.version)),
             }
         }
         return ExitCode::SUCCESS;
@@ -395,12 +406,35 @@ fn cmd_rm(store: &Store, raw_version: &str, mode: OutputMode) -> ExitCode {
 
 fn cmd_default(store: &Store, raw_version: Option<&str>, mode: OutputMode) -> ExitCode {
     if let Some(raw) = raw_version {
-        let version = match parse_canonical_version(strip_v(raw.trim())) {
-            Ok(version) => version,
+        let spec = match VersionSpec::parse(raw) {
+            Ok(spec) => spec,
+            Err(err) => {
+                emit_stderr(&format_resolve_error(&err, mode));
+                return ExitCode::from(EXIT_GENERAL_ERROR);
+            }
+        };
+        let installed = match store.installed_versions() {
+            Ok(versions) => versions,
             Err(err) => {
                 emit_stderr(&format_general_error(&err.to_string(), mode));
                 return ExitCode::from(EXIT_GENERAL_ERROR);
             }
+        };
+        let lts_cache = match &spec {
+            VersionSpec::LtsLatest | VersionSpec::LtsCodename(_) => {
+                store.read_lts_cache().ok().flatten()
+            }
+            _ => None,
+        };
+        let Some(version) = installed
+            .into_iter()
+            .find(|candidate| spec.matches(candidate, lts_cache.as_ref()))
+        else {
+            emit_stderr(&format_general_error(
+                &format!("no installed version matches `{}`", raw.trim()),
+                mode,
+            ));
+            return ExitCode::from(EXIT_GENERAL_ERROR);
         };
         if let Err(err) = store.write_default(&version) {
             emit_stderr(&format_general_error(&err.to_string(), mode));
@@ -765,4 +799,15 @@ fn strip_v(raw: &str) -> &str {
     raw.strip_prefix('v')
         .or_else(|| raw.strip_prefix('V'))
         .unwrap_or(raw)
+}
+
+fn escape_double_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }

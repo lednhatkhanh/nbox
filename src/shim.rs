@@ -27,8 +27,17 @@ pub fn prepend_path(
     bin_dir: &Path,
     existing_path: Option<&OsString>,
 ) -> Result<OsString, env::JoinPathsError> {
-    let existing = existing_path.map(env::split_paths).into_iter().flatten();
-    env::join_paths(iter::once(bin_dir.to_path_buf()).chain(existing))
+    if let Some(existing) = existing_path
+        && !existing.is_empty()
+    {
+        let mut entries = env::split_paths(existing);
+        if entries.next().as_deref() == Some(bin_dir) {
+            return Ok(existing.clone());
+        }
+        let all = iter::once(bin_dir.to_path_buf()).chain(env::split_paths(existing));
+        return env::join_paths(all);
+    }
+    env::join_paths(iter::once(bin_dir.to_path_buf()))
 }
 
 /// Executes the shim hot path for `tool` with original `args`.

@@ -304,7 +304,9 @@ impl Store {
             if !is_dir {
                 continue;
             }
-            if let Ok(version) = parse_canonical_version(name_str) {
+            if let Ok(version) = parse_canonical_version(name_str)
+                && self.is_installed(&version)
+            {
                 versions.push(version);
             }
         }
@@ -331,7 +333,7 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(StoreError::Io { path, source }),
         };
-        let trimmed = content.trim();
+        let trimmed = content.strip_prefix('\u{feff}').unwrap_or(&content).trim();
         if trimmed.is_empty() {
             Ok(None)
         } else {

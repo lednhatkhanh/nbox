@@ -3,8 +3,9 @@
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use node_semver::Version;
@@ -15,7 +16,8 @@ use thiserror::Error;
 
 use crate::resolve::{OfflineMode, VersionSpec};
 use crate::store::{
-    LtsCache, ShimTool, Store, StoreError, TempFileGuard, format_version, temp_sibling_path,
+    LtsCache, ShimTool, Store, StoreError, TempFileGuard, format_version, parse_canonical_version,
+    temp_sibling_path,
 };
 
 /// Official Node.js distribution base URL.
@@ -25,6 +27,14 @@ pub const DEFAULT_DIST_URL: &str = "https://nodejs.org/dist";
 pub const NBOX_DIST_URL_ENV: &str = "NBOX_DIST_URL";
 
 const DOWNLOAD_BUF_SIZE: usize = 64 * 1024;
+const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TARBALL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const GLOBAL_TIMEOUT: Duration = Duration::from_secs(300);
+const USER_AGENT: &str = concat!("nbox/", env!("CARGO_PKG_VERSION"));
 
 /// Supported operating system / CPU architecture pair for official Node.js tarballs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,8 +277,10 @@ pub enum InstallError {
 /// [`InstallError::Http`] / [`InstallError::InvalidIndex`] on transport or parse failures.
 pub fn fetch_index(config: &InstallConfig) -> Result<Vec<RemoteRelease>, InstallError> {
     ensure_online(config)?;
+    validate_dist_url(&config.dist_url)?;
     let url = format!("{}/index.json", config.dist_url);
-    let body = fetch_text(&url)?;
+    let agent = http_agent();
+    let body = fetch_text(&agent, &url)?;
     let raw_releases: Vec<RawRelease> =
         serde_json::from_str(&body).map_err(|err| InstallError::InvalidIndex {
             url: url.clone(),
@@ -282,7 +294,7 @@ pub fn fetch_index(config: &InstallConfig) -> Result<Vec<RemoteRelease>, Install
             .strip_prefix('v')
             .or_else(|| raw.version.strip_prefix('V'))
             .unwrap_or(&raw.version);
-        if let Ok(version) = Version::parse(stripped) {
+        if let Ok(version) = parse_canonical_version(stripped) {
             releases.push(RemoteRelease {
                 version,
                 lts: raw.lts,
@@ -355,6 +367,7 @@ pub fn install_spec(
     config: &InstallConfig,
 ) -> Result<InstallOutcome, InstallError> {
     ensure_online(config)?;
+    validate_dist_url(&config.dist_url)?;
 
     let releases = fetch_index(config)?;
     let version = resolve_remote_spec(spec, &releases)?;
@@ -379,8 +392,9 @@ pub fn install_spec(
     let tmp_tarball = temp_sibling_path(&versions_dir, &format!("{ver_str}.tar.gz"));
     let tarball_guard = TempFileGuard::new(tmp_tarball);
 
-    let actual_sha256 = download_and_hash(&tarball_url, tarball_guard.path())?;
-    let shasums_text = fetch_text(&shasums_url)?;
+    let agent = http_agent();
+    let actual_sha256 = download_and_hash(&agent, &tarball_url, tarball_guard.path())?;
+    let shasums_text = fetch_text(&agent, &shasums_url)?;
     let expected_sha256 = parse_shasums256(&shasums_text, &tarball_name).ok_or_else(|| {
         InstallError::ChecksumMissing {
             filename: tarball_name.clone(),
@@ -436,8 +450,12 @@ pub fn install_spec(
 }
 
 /// Parses the expected lowercase SHA-256 hex digest for `filename` from `SHASUMS256.txt`.
+///
+/// Fails closed (returns `None`) if `filename` is absent or appears multiple times with
+/// conflicting hashes.
 #[must_use]
 pub fn parse_shasums256(shasums: &str, filename: &str) -> Option<String> {
+    let mut found: Option<String> = None;
     for line in shasums.lines() {
         let mut parts = line.split_whitespace();
         let Some(hash) = parts.next() else {
@@ -447,14 +465,22 @@ pub fn parse_shasums256(shasums: &str, filename: &str) -> Option<String> {
             continue;
         };
         let normalized_name = name.strip_prefix('*').unwrap_or(name);
-        if normalized_name == filename
-            && hash.len() == 64
-            && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Some(hash.to_ascii_lowercase());
+        if normalized_name != filename {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let lower = hash.to_ascii_lowercase();
+        if let Some(existing) = &found {
+            if existing != &lower {
+                return None;
+            }
+        } else {
+            found = Some(lower);
         }
     }
-    None
+    found
 }
 
 const fn ensure_online(config: &InstallConfig) -> Result<(), InstallError> {
@@ -465,25 +491,54 @@ const fn ensure_online(config: &InstallConfig) -> Result<(), InstallError> {
     }
 }
 
-fn fetch_text(url: &str) -> Result<String, InstallError> {
-    let mut response = ureq::get(url).call().map_err(|err| InstallError::Http {
+fn http_agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+        .timeout_global(Some(GLOBAL_TIMEOUT))
+        .user_agent(USER_AGENT)
+        .build();
+    config.new_agent()
+}
+
+fn validate_dist_url(dist_url: &str) -> Result<(), InstallError> {
+    let lower = dist_url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        Ok(())
+    } else {
+        Err(InstallError::Http {
+            url: dist_url.to_owned(),
+            message: "NBOX_DIST_URL must use http:// or https://".to_owned(),
+        })
+    }
+}
+
+fn fetch_text(agent: &ureq::Agent, url: &str) -> Result<String, InstallError> {
+    let mut response = agent.get(url).call().map_err(|err| InstallError::Http {
         url: url.to_owned(),
         message: err.to_string(),
     })?;
     let mut body = String::new();
-    response
+    let bytes_read = response
         .body_mut()
         .as_reader()
+        .take(MAX_TEXT_BYTES + 1)
         .read_to_string(&mut body)
         .map_err(|err| InstallError::Http {
             url: url.to_owned(),
             message: err.to_string(),
         })?;
+    if bytes_read as u64 > MAX_TEXT_BYTES {
+        return Err(InstallError::Http {
+            url: url.to_owned(),
+            message: format!("response exceeded {MAX_TEXT_BYTES} byte limit"),
+        });
+    }
     Ok(body)
 }
 
-fn download_and_hash(url: &str, dest: &Path) -> Result<String, InstallError> {
-    let mut response = ureq::get(url).call().map_err(|err| InstallError::Http {
+fn download_and_hash(agent: &ureq::Agent, url: &str, dest: &Path) -> Result<String, InstallError> {
+    let mut response = agent.get(url).call().map_err(|err| InstallError::Http {
         url: url.to_owned(),
         message: err.to_string(),
     })?;
@@ -495,6 +550,7 @@ fn download_and_hash(url: &str, dest: &Path) -> Result<String, InstallError> {
 
     let mut hasher = Sha256::new();
     let mut buf = vec![0_u8; DOWNLOAD_BUF_SIZE];
+    let mut total_written: u64 = 0;
     loop {
         let read = reader.read(&mut buf).map_err(|err| InstallError::Http {
             url: url.to_owned(),
@@ -502,6 +558,13 @@ fn download_and_hash(url: &str, dest: &Path) -> Result<String, InstallError> {
         })?;
         if read == 0 {
             break;
+        }
+        total_written = total_written.saturating_add(read as u64);
+        if total_written > MAX_TARBALL_BYTES {
+            return Err(InstallError::Http {
+                url: url.to_owned(),
+                message: format!("tarball exceeded {MAX_TARBALL_BYTES} byte limit"),
+            });
         }
         let chunk = &buf[..read];
         hasher.update(chunk);
@@ -531,12 +594,21 @@ fn extract_tar_gz(tarball_path: &Path, dest_dir: &Path) -> Result<(), InstallErr
         source,
     })?;
 
+    let mut entry_count: usize = 0;
+    let mut extracted_bytes: u64 = 0;
     for entry in entries {
+        entry_count += 1;
+        if entry_count > MAX_ARCHIVE_ENTRIES {
+            return Err(InstallError::UnsafeArchiveEntry {
+                entry: tarball_path.display().to_string(),
+                reason: format!("archive exceeds {MAX_ARCHIVE_ENTRIES} entry limit"),
+            });
+        }
         let entry = entry.map_err(|source| InstallError::Io {
             path: tarball_path.to_path_buf(),
             source,
         })?;
-        extract_entry(entry, tarball_path, dest_dir)?;
+        extracted_bytes = extract_entry(entry, tarball_path, dest_dir, extracted_bytes)?;
     }
 
     Ok(())
@@ -546,7 +618,8 @@ fn extract_entry<R: Read>(
     mut entry: tar::Entry<'_, R>,
     tarball_path: &Path,
     dest_dir: &Path,
-) -> Result<(), InstallError> {
+    extracted_bytes: u64,
+) -> Result<u64, InstallError> {
     let raw_path = entry
         .path()
         .map_err(|source| InstallError::Io {
@@ -557,25 +630,61 @@ fn extract_entry<R: Read>(
     let entry_type = entry.header().entry_type();
 
     let Some(rel_path) = strip_top_component(&raw_path)? else {
-        return Ok(());
+        return Ok(extracted_bytes);
     };
+    ensure_no_symlink_ancestors(dest_dir, &rel_path, &raw_path)?;
     let target_path = dest_dir.join(&rel_path);
 
     match entry_type {
         EntryType::Directory => {
+            if fs::symlink_metadata(&target_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(InstallError::UnsafeArchiveEntry {
+                    entry: raw_path.display().to_string(),
+                    reason: "directory entry targets an existing symlink".to_owned(),
+                });
+            }
             fs::create_dir_all(&target_path).map_err(|source| InstallError::Io {
                 path: target_path,
                 source,
             })?;
+            Ok(extracted_bytes)
         }
         EntryType::Regular | EntryType::Continuous => {
+            if fs::symlink_metadata(&target_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return Err(InstallError::UnsafeArchiveEntry {
+                    entry: raw_path.display().to_string(),
+                    reason: "file entry targets an existing symlink".to_owned(),
+                });
+            }
+            let size = entry.size();
+            let new_total = extracted_bytes.saturating_add(size);
+            if new_total > MAX_EXTRACTED_BYTES {
+                return Err(InstallError::UnsafeArchiveEntry {
+                    entry: raw_path.display().to_string(),
+                    reason: format!("archive exceeds {MAX_EXTRACTED_BYTES} byte extraction limit"),
+                });
+            }
             ensure_parent_dir(&target_path)?;
             entry
                 .unpack(&target_path)
                 .map_err(|source| InstallError::Io {
-                    path: target_path,
+                    path: target_path.clone(),
                     source,
                 })?;
+            // Strip setuid, setgid, and sticky bits on extracted files.
+            let meta = fs::symlink_metadata(&target_path).map_err(|source| InstallError::Io {
+                path: target_path.clone(),
+                source,
+            })?;
+            let mode = meta.permissions().mode();
+            if mode & 0o7000 != 0 {
+                fs::set_permissions(&target_path, fs::Permissions::from_mode(mode & 0o777))
+                    .map_err(|source| InstallError::Io {
+                        path: target_path,
+                        source,
+                    })?;
+            }
+            Ok(new_total)
         }
         EntryType::Symlink => {
             let link_target = entry
@@ -596,45 +705,90 @@ fn extract_entry<R: Read>(
                 path: target_path,
                 source,
             })?;
+            Ok(extracted_bytes)
         }
         EntryType::Link => {
-            let link_target = entry
-                .link_name()
-                .map_err(|source| InstallError::Io {
-                    path: tarball_path.to_path_buf(),
-                    source,
-                })?
-                .ok_or_else(|| InstallError::UnsafeArchiveEntry {
-                    entry: raw_path.display().to_string(),
-                    reason: "hardlink entry missing link target".to_owned(),
-                })?
-                .into_owned();
-            let Some(stripped_target) = strip_top_component(&link_target)? else {
-                return Err(InstallError::UnsafeArchiveEntry {
-                    entry: raw_path.display().to_string(),
-                    reason: "hardlink points to archive root".to_owned(),
-                });
-            };
-            let existing = dest_dir.join(stripped_target);
-            ensure_parent_dir(&target_path)?;
-            replace_existing_file(&target_path)?;
-            fs::hard_link(&existing, &target_path).map_err(|source| InstallError::Io {
-                path: target_path,
-                source,
-            })?;
+            extract_hardlink(&entry, tarball_path, dest_dir, &raw_path, &target_path)?;
+            Ok(extracted_bytes)
         }
         EntryType::XHeader
         | EntryType::XGlobalHeader
         | EntryType::GNULongName
-        | EntryType::GNULongLink => {}
-        other => {
-            return Err(InstallError::UnsafeArchiveEntry {
-                entry: raw_path.display().to_string(),
-                reason: format!("unsupported tar entry type {other:?}"),
-            });
+        | EntryType::GNULongLink => Ok(extracted_bytes),
+        other => Err(InstallError::UnsafeArchiveEntry {
+            entry: raw_path.display().to_string(),
+            reason: format!("unsupported tar entry type {other:?}"),
+        }),
+    }
+}
+
+fn extract_hardlink<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    tarball_path: &Path,
+    dest_dir: &Path,
+    raw_path: &Path,
+    target_path: &Path,
+) -> Result<(), InstallError> {
+    let link_target = entry
+        .link_name()
+        .map_err(|source| InstallError::Io {
+            path: tarball_path.to_path_buf(),
+            source,
+        })?
+        .ok_or_else(|| InstallError::UnsafeArchiveEntry {
+            entry: raw_path.display().to_string(),
+            reason: "hardlink entry missing link target".to_owned(),
+        })?
+        .into_owned();
+    let Some(stripped_target) = strip_top_component(&link_target)? else {
+        return Err(InstallError::UnsafeArchiveEntry {
+            entry: raw_path.display().to_string(),
+            reason: "hardlink points to archive root".to_owned(),
+        });
+    };
+    ensure_no_symlink_ancestors(dest_dir, &stripped_target, raw_path)?;
+    let existing = dest_dir.join(&stripped_target);
+    let existing_meta =
+        fs::symlink_metadata(&existing).map_err(|_| InstallError::UnsafeArchiveEntry {
+            entry: raw_path.display().to_string(),
+            reason: "hardlink target does not exist inside archive".to_owned(),
+        })?;
+    if !existing_meta.file_type().is_file() {
+        return Err(InstallError::UnsafeArchiveEntry {
+            entry: raw_path.display().to_string(),
+            reason: "hardlink target must be a regular file".to_owned(),
+        });
+    }
+    ensure_parent_dir(target_path)?;
+    replace_existing_file(target_path)?;
+    fs::hard_link(&existing, target_path).map_err(|source| InstallError::Io {
+        path: target_path.to_path_buf(),
+        source,
+    })
+}
+
+fn ensure_no_symlink_ancestors(
+    dest_dir: &Path,
+    rel_path: &Path,
+    raw_path: &Path,
+) -> Result<(), InstallError> {
+    let Some(parent) = rel_path.parent() else {
+        return Ok(());
+    };
+    let mut cursor = dest_dir.to_path_buf();
+    for component in parent.components() {
+        if let Component::Normal(part) = component {
+            cursor.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&cursor)
+                && meta.file_type().is_symlink()
+            {
+                return Err(InstallError::UnsafeArchiveEntry {
+                    entry: raw_path.display().to_string(),
+                    reason: format!("ancestor path `{}` is a symlink", cursor.display()),
+                });
+            }
         }
     }
-
     Ok(())
 }
 
@@ -693,6 +847,12 @@ fn validate_link_target(
     entry_rel_path: &Path,
     link_target: &Path,
 ) -> Result<(), InstallError> {
+    if link_target.as_os_str().is_empty() {
+        return Err(InstallError::UnsafeArchiveEntry {
+            entry: raw_entry.display().to_string(),
+            reason: "symlink target is empty".to_owned(),
+        });
+    }
     if link_target.is_absolute() {
         return Err(InstallError::UnsafeArchiveEntry {
             entry: raw_entry.display().to_string(),

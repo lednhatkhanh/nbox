@@ -138,7 +138,7 @@ impl ResolveEnv {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let offline = if env_flag_is_set(NBOX_OFFLINE_ENV) {
+        let offline = if offline_flag_is_set(NBOX_OFFLINE_ENV) {
             OfflineMode::Offline
         } else {
             OfflineMode::Online
@@ -171,6 +171,10 @@ impl ResolveEnv {
 
 fn env_flag_is_set(name: &str) -> bool {
     matches!(env::var(name).ok().as_deref().map(str::trim), Some("1"))
+}
+
+fn offline_flag_is_set(name: &str) -> bool {
+    env::var(name).is_ok_and(|val| matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
 /// Parsed representation of a Node.js version selector.
@@ -487,8 +491,8 @@ pub fn resolve_local(
     cwd: &Path,
     env: &ResolveEnv,
 ) -> Result<ResolvedVersion, ResolveError> {
-    let installed = store.installed_versions()?;
     let Some(request) = discover_request(store, cwd, env)? else {
+        let installed = store.installed_versions()?;
         return Err(ResolveError::NoVersionConfigured {
             installed,
             offline: env.offline,
@@ -496,6 +500,18 @@ pub fn resolve_local(
         });
     };
 
+    // Fast path: exact pin already installed skips enumerating `$NBOX_HOME/versions`.
+    if let VersionSpec::Exact(target) = &request.spec
+        && store.is_installed(target)
+    {
+        return Ok(ResolvedVersion {
+            version: target.clone(),
+            request,
+            fallback_used: None,
+        });
+    }
+
+    let installed = store.installed_versions()?;
     let lts_cache = match &request.spec {
         VersionSpec::LtsLatest | VersionSpec::LtsCodename(_) => store.read_lts_cache()?,
         _ => None,
@@ -565,6 +581,7 @@ fn read_first_non_empty_line(
         }
     };
 
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -590,8 +607,9 @@ fn read_package_json_node_engine(path: &Path) -> Result<Option<String>, ResolveE
         }
     };
 
+    let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
     let pkg: PackageJson =
-        serde_json::from_str(&content).map_err(|source| ResolveError::InvalidPackageJson {
+        serde_json::from_str(content).map_err(|source| ResolveError::InvalidPackageJson {
             path: path.to_path_buf(),
             source,
         })?;

@@ -2,14 +2,14 @@
 
 ## 1. Goal & Non-Goals
 
-**Goal:** Build a single-binary, zero-hook Node.js version manager in Rust designed for macOS (arm64/x64) and Linux (x64/arm64), prioritizing reliability inside non-interactive shells, parallel git worktrees, and read-only / offline AI coding agent sandboxes.
+**Goal:** Build a single-binary, zero-hook Node.js version manager in Rust designed for modern macOS (27+, `arm64`/`x64`) and modern Linux (`x64`/`arm64`), built with Rust `1.100+`, prioritizing reliability inside non-interactive shells, parallel git worktrees, and read-only / offline AI coding agent sandboxes.
 
 **Explicit Non-Goals (Do Not Implement):**
 
 - No pnpm, yarn, bun, or `packageManager` field management (user runs standalone pnpm).
 - No shell hooks (`cd` overrides, `eval "$(nbox env)"`, or per-session multishell temp directories).
 - No plugin system, polyglot runtimes, or task runner.
-- No native Windows support (POSIX/Unix `execve` only; WSL2 works via Linux target).
+- No Windows support at all (compile-time rejected via `compile_error!`; POSIX/Unix `execve` only on modern macOS 27+ and Linux).
 - No async runtime (`tokio`) or OpenSSL C dependencies.
 
 ## 2. Directory Layout & Read-Only Contract

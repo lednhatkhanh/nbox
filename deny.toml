@@ -1,0 +1,42 @@
+# cargo-deny policy for nbox.
+# Run with: cargo deny check
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "ISC",
+    "BSD-3-Clause",
+    "0BSD",
+    "Zlib",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+    { name = "tokio" },
+    { name = "async-std" },
+    { name = "lzma-sys" },
+    { name = "xz2" },
+    { name = "libz-sys" },
+    { name = "xattr" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

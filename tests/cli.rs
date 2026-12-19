@@ -464,3 +464,78 @@ fn auto_install_shim_opt_in_and_offline_override() {
     );
     assert!(home.path().join("versions/24.1.0/bin/node").is_file());
 }
+
+#[test]
+fn auto_default_remote_installed_marker_and_partial_default() {
+    let server = mock_dist_server();
+    let home = TempDir::new().unwrap();
+
+    let init = Command::new(NBOX_BIN)
+        .arg("init")
+        .env("NBOX_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+
+    let nbox = home.path().join("bin/nbox");
+
+    // First install auto-sets default.
+    let first = run_nbox(
+        &nbox,
+        home.path(),
+        &server.base_url,
+        &["install", "22.15.1"],
+    );
+    assert!(first.status.success());
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains("set as default"),
+        "got: {}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    assert_eq!(
+        fs::read_to_string(home.path().join("default"))
+            .unwrap()
+            .trim(),
+        "22.15.1"
+    );
+
+    // Second install must NOT overwrite existing default.
+    let second = run_nbox(&nbox, home.path(), &server.base_url, &["install", "24"]);
+    assert!(second.status.success());
+    assert_eq!(
+        fs::read_to_string(home.path().join("default"))
+            .unwrap()
+            .trim(),
+        "22.15.1"
+    );
+
+    // `nbox ls --remote` marks locally installed releases with `[installed]`.
+    let remote = run_nbox(&nbox, home.path(), &server.base_url, &["ls", "--remote"]);
+    let remote_out = String::from_utf8_lossy(&remote.stdout);
+    assert!(
+        remote_out.contains("22.15.1 (LTS: Jod) [installed]"),
+        "got: {remote_out}"
+    );
+    assert!(
+        remote_out.contains("24.1.0 [installed]"),
+        "got: {remote_out}"
+    );
+    assert!(
+        remote_out.contains("20.18.2 (LTS: Iron)\n"),
+        "got: {remote_out}"
+    );
+
+    // `nbox default 24` resolves partial spec to canonical installed version.
+    let def_24 = run_nbox(&nbox, home.path(), &server.base_url, &["default", "24"]);
+    assert!(def_24.status.success());
+    assert_eq!(
+        fs::read_to_string(home.path().join("default"))
+            .unwrap()
+            .trim(),
+        "24.1.0"
+    );
+
+    // `nbox default` rejects partial spec with no matching installed version.
+    let def_missing = run_nbox(&nbox, home.path(), &server.base_url, &["default", "22.14"]);
+    assert_eq!(def_missing.status.code(), Some(1));
+}

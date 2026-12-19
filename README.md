@@ -1,6 +1,6 @@
 # nbox
 
-A sandbox-first, single-binary, zero-hook Node.js version manager written in Rust for macOS (`arm64`/`x64`) and Linux (`x64`/`arm64`).
+A sandbox-first, single-binary, zero-hook Node.js version manager written in Rust for modern macOS (27+, `arm64`/`x64`) and modern Linux (`x64`/`arm64`).
 
 `nbox` is built for non-interactive shells, parallel git worktrees, CI runners, and read-only / offline AI coding agent sandboxes. When invoked as `node`, `npm`, or `npx`, it skips CLI parsing entirely, resolves the version using read-only filesystem operations, prepends the resolved version's `bin/` directory to `PATH` to avoid recursive shim hops, and replaces itself directly via POSIX `execve`.
 
@@ -17,12 +17,12 @@ By design, `nbox` does **not**:
 - Manage `pnpm`, `yarn`, `bun`, or `packageManager` fields (use standalone `pnpm`).
 - Install shell hooks or per-session temp directories.
 - Provide plugins, polyglot runtimes, or a task runner.
-- Support native Windows (POSIX/Unix `execve` only; WSL2 works via the Linux target).
+- Support Windows at all (rejected at compile time; POSIX/Unix `execve` only).
 
 ## Requirements
 
-- macOS (`arm64` or `x64`) or Linux (`x64` or `arm64`)
-- Rust `1.88+` (edition `2024`) to build from source
+- Modern macOS (27+, `arm64` or `x64`) or modern Linux (`x64` or `arm64`)
+- Rust `1.100+` (edition `2024`) to build from source
 
 ## Quick Start
 
@@ -43,11 +43,10 @@ export PATH="$HOME/.nbox/shims:$PATH"
 set -gx PATH "$HOME/.nbox/shims" $PATH
 ```
 
-Install a Node.js version, set a default, and verify precedence:
+Install a Node.js version and verify precedence (the first installed version is automatically set as `default`):
 
 ```sh
 nbox install lts/*
-nbox default 22.15.1
 nbox doctor
 ```
 
@@ -115,10 +114,10 @@ Only parsed when `argv[0]` is not `node`, `npm`, or `npx`:
 | Command | Description |
 | --- | --- |
 | `nbox init [--shell <bash\|zsh\|fish>]` | Create `$NBOX_HOME/{bin,shims,versions}`, install `$NBOX_HOME/bin/nbox`, link `shims/{node,npm,npx}`, and print the `PATH` export line. |
-| `nbox install [SPEC]` | Resolve `SPEC` (or project version file / default if omitted) against `index.json`, download `.tar.gz`, verify SHA-256 against `SHASUMS256.txt`, extract atomically, and refresh `lts-cache.json`. Respects `NBOX_OFFLINE=1`. |
-| `nbox ls [--remote [--lts]] [--limit <N>]` | List installed versions marking `(active)` and `(default)`. With `--remote`, list recent remote releases (default limit: `20`), optionally filtered to `--lts`. |
+| `nbox install [SPEC]` | Resolve `SPEC` (or project version file / default if omitted) against `index.json`, download `.tar.gz`, verify SHA-256 against `SHASUMS256.txt`, extract atomically, refresh `lts-cache.json`, and set as `default` when no default exists yet. Respects `NBOX_OFFLINE=1`. |
+| `nbox ls [--remote [--lts]] [--limit <N>]` | List installed versions marking `(active)` and `(default)`. With `--remote`, list recent remote releases (default limit: `20`), optionally filtered to `--lts`, marking locally installed ones with `[installed]`. |
 | `nbox rm <VERSION>` | Remove `$NBOX_HOME/versions/<VERSION>` (validates strict canonical `X.Y.Z`, warns if still set as `default`). |
-| `nbox default [VERSION]` | Print or atomically set `$NBOX_HOME/default` (validates `VERSION` is installed). |
+| `nbox default [SPEC]` | Print or atomically set `$NBOX_HOME/default` to the highest locally installed version matching `SPEC` (exact, partial like `22`, `lts/*`, `lts/jod`, or range). |
 | `nbox which` | Print resolved `node` path, version, and source rule (including `fallback=<policy>` when a fallback was used). |
 | `nbox doctor` | Check `$NBOX_HOME` permissions (read-only is accepted for shims), `bin/nbox`, shim symlinks, `PATH` precedence before `/opt/homebrew/bin` and `/usr/local/bin` (and any other `node` on `PATH`), clean `sh -c 'command -v node'` resolution, installed versions, and `default` validity. |
 | `nbox exec <VERSION> -- <CMD>...` | Run `<CMD>` with `NBOX_VERSION=<VERSION>` and the resolved version's `bin/` prepended to `PATH`, without mutating any state. |
@@ -156,6 +155,7 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 NO_PROXY=127.0.0.1,localhost cargo test
+cargo deny check   # requires cargo-deny; enforces deny.toml
 ```
 
 > Note: `tests/installer.rs` and parts of `tests/cli.rs` spin up a local loopback HTTP mock server; `NO_PROXY=127.0.0.1,localhost` prevents HTTP proxy environment variables from intercepting `127.0.0.1`.
