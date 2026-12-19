@@ -24,30 +24,173 @@ By design, `nbox` does **not**:
 - Modern macOS (27+, `arm64` or `x64`) or modern Linux (`x64` or `arm64`)
 - Rust `1.100+` (edition `2024`) to build from source
 
-## Quick Start
+## Install & Upgrade
 
-Build and initialize `$HOME/.nbox` (or override with `NBOX_HOME`):
+### Build & Initialize
 
 ```sh
+git clone https://github.com/lednhatkhanh/nbox.git
+cd nbox
 cargo build --release
 ./target/release/nbox init
 ```
 
-`nbox init` creates `$NBOX_HOME/{bin,shims,versions}`, atomically copies the binary to `$NBOX_HOME/bin/nbox`, creates relative symlinks for `shims/{node,npm,npx} -> ../bin/nbox`, and prints a single `PATH` export line for your shell:
+`nbox init` creates `$NBOX_HOME/{bin,shims,versions}`, atomically copies the binary to `$NBOX_HOME/bin/nbox`, creates relative symlinks for `shims/{node,npm,npx} -> ../bin/nbox`, and prints the `PATH` export line for your shell.
+
+Add both `$HOME/.nbox/shims` and `$HOME/.nbox/bin` to `PATH` (putting `shims` first so `node`, `npm`, and `npx` resolve before system/Homebrew binaries):
 
 ```sh
 # Bash / Zsh (auto-detected from $SHELL, or pass --shell bash|zsh)
-export PATH="$HOME/.nbox/shims:$PATH"
+export PATH="$HOME/.nbox/shims:$HOME/.nbox/bin:$PATH"
 
 # Fish (--shell fish)
-set -gx PATH "$HOME/.nbox/shims" $PATH
+set -gx PATH "$HOME/.nbox/shims" "$HOME/.nbox/bin" $PATH
 ```
 
-Install a Node.js version and verify precedence (the first installed version is automatically set as `default`):
+Open a new shell, install your first Node.js version (automatically set as `default`), and verify:
 
 ```sh
 nbox install lts/*
 nbox doctor
+```
+
+### Try It in an Isolated Temp Directory
+
+To test `nbox` without touching `$HOME/.nbox` or your shell config:
+
+```sh
+export NBOX_HOME="$(mktemp -d)"
+./target/release/nbox init
+export PATH="$NBOX_HOME/shims:$NBOX_HOME/bin:$PATH"
+nbox install lts/*
+nbox which
+nbox doctor
+node -v
+```
+
+### Upgrade `nbox`
+
+Re-running `init` atomically replaces `$NBOX_HOME/bin/nbox` while preserving installed versions, `default`, and `lts-cache.json`:
+
+```sh
+git pull
+cargo build --release
+./target/release/nbox init
+```
+
+## Using with Zsh & Oh My Zsh
+
+`nbox` requires **no Oh My Zsh plugin, no `eval`, and no `chpwd` hook**—it adds zero shell startup overhead and behaves identically in interactive terminals, scripts, and non-interactive AI agent subshells.
+
+1. Remove any competing Node.js version manager plugins (`nvm`, `fnm`, `asdf`, `mise`, `volta`) from `plugins=(...)` and remove their shell init lines from `~/.zshrc` so they do not override `PATH`.
+   - Oh My Zsh's `node` and `npm` utility/completion plugins remain compatible.
+2. Put `nbox`'s `PATH` line **near the bottom of `~/.zshrc`**, *after* Homebrew and `source $ZSH/oh-my-zsh.sh`:
+
+```zsh
+# Homebrew (if installed)
+eval "$(/opt/homebrew/bin/brew shellenv)"
+
+plugins=(git node npm)
+source "$ZSH/oh-my-zsh.sh"
+
+# nbox (must come after Homebrew and Oh My Zsh so shims win on PATH)
+export PATH="$HOME/.nbox/shims:$HOME/.nbox/bin:$PATH"
+```
+
+3. Restart Zsh (or run `exec zsh`) and verify precedence:
+
+```zsh
+nbox doctor
+sh -c 'command -v node'
+```
+
+## Using with `.node-version`, `.nvmrc`, and `.npmrc`
+
+### `.node-version`
+
+Place a single version selector in your repo root (or any package directory in a monorepo). `nbox` walks upward from `cwd` and picks the closest match:
+
+```text
+22.15.1
+```
+
+Supported formats: exact (`22.15.1`), partial (`22`, `22.15`), `v`-prefixed (`v22.15.1`), LTS (`lts/*`, `lts/jod`), or an npm semver range (`>=20`, `^22.12.0`).
+
+Inside a repo with `.node-version` (or `.nvmrc` / `package.json#engines.node`), run `nbox install` with no argument to install the version required by the project:
+
+```sh
+nbox install
+nbox which
+```
+
+### `.nvmrc`
+
+Same formats as `.node-version`, with blank lines and `#` comments ignored (handy for teams sharing repos with `nvm` users):
+
+```text
+# Match Node 22 LTS
+lts/jod
+```
+
+If both `.node-version` and `.nvmrc` exist in the same directory, `.node-version` takes precedence.
+
+### `.npmrc`
+
+`.npmrc` configures `npm` itself (registries, scopes, auth tokens, cache paths, `engine-strict=true`)—it does **not** select the Node.js version.
+
+`nbox` works transparently with both project-level `.npmrc` and `~/.npmrc`: invoking `npm` or `npx` through `$NBOX_HOME/shims` replaces the process directly via `execve` into the resolved version's `bin/npm` or `bin/npx` with your original working directory, arguments, and environment untouched.
+
+Example combining `.node-version`, `package.json`, and `.npmrc`:
+
+```ini
+# .npmrc
+engine-strict=true
+```
+
+```json
+{
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}
+```
+
+- Run `nbox which` to see which file or env var selected the active version.
+- Run `npm config list` to verify `npm` picked up your `.npmrc` settings under the resolved Node version.
+
+## Cleanup & Uninstall
+
+### Remove Unused Node.js Versions
+
+List installed versions and delete any you no longer need:
+
+```sh
+nbox ls
+nbox rm 20.18.2
+```
+
+`nbox rm` requires a strict canonical `X.Y.Z` version (never deletes by partial match). If you remove the version currently set as `default`, switch first:
+
+```sh
+nbox default 22
+nbox rm 20.18.2
+```
+
+### Uninstall `nbox` Completely
+
+`nbox` stores everything inside `$NBOX_HOME` (default `$HOME/.nbox`) and writes no files, hooks, or caches anywhere else.
+
+1. Remove the `export PATH="$HOME/.nbox/shims:$HOME/.nbox/bin:$PATH"` line (or Fish `set -gx PATH ...` line) from `~/.zshrc`, `~/.bashrc`, or `~/.config/fish/config.fish`.
+2. Delete `$NBOX_HOME`:
+
+```sh
+rm -rf "${NBOX_HOME:-$HOME/.nbox}"
+```
+
+If you made `$NBOX_HOME` read-only for sandbox testing, restore write permission before deleting:
+
+```sh
+chmod -R u+w "${NBOX_HOME:-$HOME/.nbox}" && rm -rf "${NBOX_HOME:-$HOME/.nbox}"
 ```
 
 ## Directory Layout & Read-Only Contract
@@ -101,7 +244,7 @@ Installed directories in `$NBOX_HOME/versions` are sorted descending by semver:
 | --- | --- | --- |
 | `NBOX_HOME` | `$HOME/.nbox` | Root directory for binary, shims, installed versions, `default`, and `lts-cache.json`. |
 | `NBOX_VERSION` | unset | Highest-priority version selector override. |
-| `NBOX_OFFLINE` | unset | When set to `1`, strictly forbids all network access in both shim mode and CLI (overrides `NBOX_AUTO_INSTALL`). |
+| `NBOX_OFFLINE` | unset | When set to `1` or `true`, strictly forbids all network access in both shim mode and CLI (overrides `NBOX_AUTO_INSTALL`). |
 | `NBOX_FALLBACK` | `strict` | Behavior when a requested version is not installed locally: `strict` (fail), `minor` (exact `22.14.0` → `22.14.x` → `22.x`), `major` (`22.x`), or `any` (`$NBOX_HOME/default`, then highest installed). |
 | `NBOX_AUTO_INSTALL` | unset | When set to `1` and `NBOX_OFFLINE` is not `1`, shims automatically install missing versions on demand. |
 | `NBOX_STOP_DIR` | unset | Optional ancestor directory where the upward project-file walk stops (inclusive). |
@@ -137,7 +280,7 @@ policy: offline=true fallback=strict
 hint: run `nbox install 22.14.0` on host or set NBOX_FALLBACK=minor
 ```
 
-**Exit codes:** `127` for missing Node.js version or binary; `1` for general CLI, configuration, or `doctor` errors.
+**Exit codes:** `127` for missing Node.js version or binary; `1` for general CLI, configuration, or `doctor` errors; `2` for invalid CLI arguments.
 
 ## Installer Security & Atomicity
 
