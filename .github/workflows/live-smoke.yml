@@ -1,0 +1,116 @@
+name: Live Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  live-smoke:
+    name: Live nodejs.org Smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: live-smoke-${{ matrix.os }}
+      - name: Build release binary
+        run: cargo build --locked --release
+      - name: Run live end-to-end smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'chmod -R u+w "$tmp_dir" 2>/dev/null || true; rm -rf "$tmp_dir"' EXIT
+
+          export NBOX_HOME="$tmp_dir/nbox-home"
+          work_dir="$tmp_dir/work"
+          mkdir -p "$work_dir"
+
+          ./target/release/nbox init --shell bash >/dev/null
+          export PATH="$NBOX_HOME/shims:$NBOX_HOME/bin:$PATH"
+
+          echo "::group::Remote LTS listing"
+          nbox ls --remote --lts --limit 5
+          echo "::endgroup::"
+
+          echo "::group::Install lts/* and 20"
+          nbox install "lts/*"
+          default_ver="$(nbox default)"
+          echo "Auto-default version: $default_ver"
+          test -n "$default_ver"
+
+          nbox install 20
+          after_second_default="$(nbox default)"
+          test "$default_ver" = "$after_second_default"
+
+          ver_20="$(nbox exec 20 -- node -p process.versions.node)"
+          echo "Resolved Node 20 version: $ver_20"
+          [[ "$ver_20" == 20.* ]]
+          echo "::endgroup::"
+
+          echo "::group::CLI & project-file resolution"
+          nbox ls
+          nbox which
+          nbox doctor
+
+          actual_node="$(node -p process.versions.node)"
+          test "$actual_node" = "$default_ver"
+          npm --version
+          npx --version
+
+          mkdir -p "$work_dir/nv" "$work_dir/nvmrc" "$work_dir/pkg"
+          printf '%s\n' "$ver_20" > "$work_dir/nv/.node-version"
+          test "$(cd "$work_dir/nv" && node -p process.versions.node)" = "$ver_20"
+
+          printf '# comment\n20\n' > "$work_dir/nvmrc/.nvmrc"
+          test "$(cd "$work_dir/nvmrc" && node -p process.versions.node)" = "$ver_20"
+
+          printf '{ "engines": { "node": "20.x" } }\n' > "$work_dir/pkg/package.json"
+          test "$(cd "$work_dir/pkg" && node -p process.versions.node)" = "$ver_20"
+          echo "::endgroup::"
+
+          echo "::group::Read-only + offline sandbox verification"
+          chmod -R a-w "$NBOX_HOME"
+          test "$(NBOX_OFFLINE=1 node -p process.versions.node)" = "$default_ver"
+          NBOX_OFFLINE=1 npm --version
+          NBOX_OFFLINE=1 npx --version
+          NBOX_OFFLINE=1 nbox which
+          NBOX_OFFLINE=1 nbox doctor
+          test "$(NBOX_OFFLINE=1 NBOX_FALLBACK=minor NBOX_VERSION=20.0.0 node -p process.versions.node)" = "$ver_20"
+
+          set +e
+          missing_stderr="$(NBOX_OFFLINE=1 NBOX_VERSION=18.0.0 node -v 2>&1 >/dev/null)"
+          missing_code=$?
+          set -e
+          echo "Missing version exit code: $missing_code"
+          echo "$missing_stderr"
+          test "$missing_code" -eq 127
+          grep -q "nbox: error: node version not installed" <<< "$missing_stderr"
+          if LC_ALL=C grep -q $'\x1b' <<< "$missing_stderr"; then
+            echo "::error::Unexpected ANSI escape sequence in non-TTY diagnostic"
+            exit 1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::Cleanup & remove"
+          chmod -R u+w "$NBOX_HOME"
+          nbox rm "$ver_20"
+          test ! -d "$NBOX_HOME/versions/$ver_20"
+          echo "::endgroup::"

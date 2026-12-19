@@ -61,4 +61,5 @@ cargo deny check
 
 - `.github/workflows/ci.yml` runs `lint`, `test` (`ubuntu-latest` + `macos-latest`, including release build and smoke test), `msrv` (`1.100`), and `audit` (`cargo-deny`) with `Swatinem/rust-cache@v2` and `actions/checkout@v7`.
 - `.github/workflows/release.yml` triggers on `v*` tags matching `Cargo.toml`, runs `cargo-deny` and tests, builds/smoke-tests `darwin-arm64`, `linux-x64`, and `linux-arm64` release binaries, and publishes `.tar.gz` archives + `SHA256SUMS.txt` to GitHub Releases via `gh release create`.
+- `.github/workflows/live-smoke.yml` runs manually (`workflow_dispatch`) and weekly (Mondays 04:00 UTC) against real `https://nodejs.org/dist` on `macos-latest`, `ubuntu-latest`, and `ubuntu-24.04-arm`, including read-only (`chmod -R a-w`) + `NBOX_OFFLINE=1` verification.
 - Release builds use `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`.
