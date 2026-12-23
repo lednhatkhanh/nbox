@@ -17,7 +17,8 @@ Engineering rules and invariants for coding agents working on `nbox`.
 - `src/install.rs` — bounded `ureq` HTTP agent (`http://`/`https://` only, explicit timeouts), streaming SHA-256 verification against `SHASUMS256.txt` (fails closed on conflicting duplicates), zip-slip/symlink/hardlink/mode-bit hardening, atomic `rename` with concurrent-race handling.
 - `src/cli.rs` — `clap` derive CLI using `Cli::try_parse()` (`init`, `install`, `ls`, `rm`, `default`, `which`, `doctor`, `exec`).
 - `src/diag.rs` — TTY vs non-TTY diagnostic formatting (zero ANSI escapes on non-TTY, structured key-value lines).
-- `tests/` — `resolution.rs`, `readonly.rs`, `installer.rs`, `cli.rs`, `security.rs`, `agent_sandbox.rs`, shared `common/mod.rs`.
+- `src/log.rs` — opt-in, fail-open JSONL diagnostic logging (`NBOX_LOG_FILE`, disabled by default, 10 MiB single-generation rotation).
+- `tests/` — `resolution.rs`, `readonly.rs`, `installer.rs`, `cli.rs`, `logging.rs`, `security.rs`, `agent_sandbox.rs`, shared `common/mod.rs`.
 
 ## Hard Invariants
 

@@ -8,6 +8,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -16,6 +17,7 @@ use crate::diag::{
     format_general_error, format_resolve_error,
 };
 use crate::install::{InstallConfig, InstallOutcome, fetch_index, install_spec};
+use crate::log::{LogEvent, LogMode, LogOutcome, Logger};
 use crate::resolve::{ResolveEnv, VersionSpec, discover_request, resolve_local};
 use crate::shim::prepend_path;
 use crate::store::{
@@ -92,8 +94,61 @@ enum Commands {
     },
 }
 
+impl Commands {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Init { .. } => "init",
+            Self::Install { .. } => "install",
+            Self::Ls { .. } => "ls",
+            Self::Rm { .. } => "rm",
+            Self::Default { .. } => "default",
+            Self::Which => "which",
+            Self::Doctor => "doctor",
+            Self::Exec { .. } => "exec",
+        }
+    }
+}
+
+struct CmdOutcome {
+    exit_code: u8,
+    requested: Option<String>,
+    source: Option<String>,
+    resolved: Option<String>,
+    fast_path: Option<bool>,
+    fallback_used: Option<String>,
+    error: Option<String>,
+}
+
+impl CmdOutcome {
+    const fn ok() -> Self {
+        Self {
+            exit_code: 0,
+            requested: None,
+            source: None,
+            resolved: None,
+            fast_path: None,
+            fallback_used: None,
+            error: None,
+        }
+    }
+
+    const fn err(exit_code: u8, error: String) -> Self {
+        Self {
+            exit_code,
+            requested: None,
+            source: None,
+            resolved: None,
+            fast_path: None,
+            fallback_used: None,
+            error: Some(error),
+        }
+    }
+}
+
 /// Runs the `nbox` CLI using process arguments.
 pub fn run() -> ExitCode {
+    let started = Instant::now();
+    let logger = Logger::from_env();
     let mode = OutputMode::from_stderr();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -106,50 +161,93 @@ pub fn run() -> ExitCode {
                 return ExitCode::SUCCESS;
             };
             let _ = write!(stream, "{err}");
-            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
+            let code = u8::try_from(err.exit_code()).unwrap_or(2);
+            logger.emit(|| {
+                let mut ev = LogEvent::base(LogMode::Cli, "cli", mode, started);
+                ev.outcome = LogOutcome::Error;
+                ev.exit_code = code;
+                ev.error = err
+                    .to_string()
+                    .lines()
+                    .next()
+                    .map(str::to_owned)
+                    .or_else(|| Some("invalid CLI arguments".to_owned()));
+                ev
+            });
+            return ExitCode::from(code);
         }
     };
 
+    let cmd_name = cli.command.name();
     let store = match Store::from_env() {
         Ok(store) => store,
         Err(err) => {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            logger.emit(|| {
+                let mut ev = LogEvent::base(LogMode::Cli, cmd_name, mode, started);
+                ev.outcome = LogOutcome::Error;
+                ev.exit_code = EXIT_GENERAL_ERROR;
+                ev.error = Some(msg);
+                ev
+            });
             return ExitCode::from(EXIT_GENERAL_ERROR);
         }
     };
 
-    match cli.command {
+    let outcome = match cli.command {
         Commands::Init { shell } => cmd_init(&store, shell, mode),
         Commands::Install { spec } => cmd_install(&store, spec.as_deref(), mode),
         Commands::Ls { remote, lts, limit } => cmd_ls(&store, remote, lts, limit, mode),
         Commands::Rm { version } => cmd_rm(&store, &version, mode),
         Commands::Default { version } => cmd_default(&store, version.as_deref(), mode),
         Commands::Which => cmd_which(&store, mode),
-        Commands::Doctor => cmd_doctor(&store),
-        Commands::Exec { version, command } => cmd_exec(&store, &version, &command, mode),
-    }
+        Commands::Doctor => cmd_doctor(&store, &logger),
+        Commands::Exec { version, command } => {
+            cmd_exec(&store, &version, &command, mode, &logger, started)
+        }
+    };
+
+    let exit_code = outcome.exit_code;
+    logger.emit(|| {
+        let mut ev = LogEvent::base(LogMode::Cli, cmd_name, mode, started);
+        ev.outcome = if outcome.exit_code == 0 {
+            LogOutcome::Ok
+        } else {
+            LogOutcome::Error
+        };
+        ev.exit_code = outcome.exit_code;
+        ev.cwd = env::current_dir().ok().map(|p| p.display().to_string());
+        ev.requested = outcome.requested;
+        ev.source = outcome.source;
+        ev.resolved = outcome.resolved;
+        ev.fast_path = outcome.fast_path;
+        ev.fallback_used = outcome.fallback_used;
+        ev.error = outcome.error;
+        ev
+    });
+
+    ExitCode::from(exit_code)
 }
 
-fn cmd_init(store: &Store, shell: Option<ShellKind>, mode: OutputMode) -> ExitCode {
+fn cmd_init(store: &Store, shell: Option<ShellKind>, mode: OutputMode) -> CmdOutcome {
     for dir in [store.bin_dir(), store.shims_dir(), store.versions_dir()] {
         if let Err(err) = fs::create_dir_all(&dir) {
-            emit_stderr(&format_general_error(
-                &format!("failed to create {}: {err}", dir.display()),
-                mode,
-            ));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = format!("failed to create {}: {err}", dir.display());
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     }
 
     if let Err(err) = install_self_binary(store) {
         emit_stderr(&format_general_error(&err, mode));
-        return ExitCode::from(EXIT_GENERAL_ERROR);
+        return CmdOutcome::err(EXIT_GENERAL_ERROR, err);
     }
 
     for tool in ShimTool::ALL {
         if let Err(err) = ensure_shim_symlink(&store.shim_path(tool)) {
             emit_stderr(&format_general_error(&err, mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, err);
         }
     }
 
@@ -160,7 +258,7 @@ fn cmd_init(store: &Store, shell: Option<ShellKind>, mode: OutputMode) -> ExitCo
         ShellKind::Bash | ShellKind::Zsh => format!("export PATH=\"{escaped}:$PATH\""),
     };
     println!("{export_line}");
-    ExitCode::SUCCESS
+    CmdOutcome::ok()
 }
 
 fn install_self_binary(store: &Store) -> Result<(), String> {
@@ -228,102 +326,135 @@ fn detect_shell() -> ShellKind {
     }
 }
 
-fn cmd_install(store: &Store, raw_spec: Option<&str>, mode: OutputMode) -> ExitCode {
+fn resolve_install_spec(
+    store: &Store,
+    raw_spec: Option<&str>,
+    resolve_env: &ResolveEnv,
+    mode: OutputMode,
+) -> Result<(VersionSpec, Option<String>, Option<String>), Box<CmdOutcome>> {
+    if let Some(raw) = raw_spec {
+        return match VersionSpec::parse(raw) {
+            Ok(spec) => Ok((spec, Some(raw.trim().to_owned()), None)),
+            Err(err) => {
+                let msg = err.to_string();
+                emit_stderr(&format_resolve_error(&err, mode));
+                let mut out = CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
+                out.requested = Some(raw.trim().to_owned());
+                Err(Box::new(out))
+            }
+        };
+    }
+
+    let cwd = env::current_dir().map_err(|err| {
+        let msg = format!("failed to determine current directory: {err}");
+        emit_stderr(&format_general_error(&msg, mode));
+        Box::new(CmdOutcome::err(EXIT_GENERAL_ERROR, msg))
+    })?;
+
+    match discover_request(store, &cwd, resolve_env) {
+        Ok(Some(req)) => Ok((req.spec, Some(req.raw), Some(req.source.to_string()))),
+        Ok(None) => {
+            let msg =
+                "no version spec provided and no project version file or default found".to_owned();
+            emit_stderr(&format_general_error(&msg, mode));
+            Err(Box::new(CmdOutcome::err(EXIT_GENERAL_ERROR, msg)))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            emit_stderr(&format_resolve_error(&err, mode));
+            Err(Box::new(CmdOutcome::err(EXIT_GENERAL_ERROR, msg)))
+        }
+    }
+}
+
+fn cmd_install(store: &Store, raw_spec: Option<&str>, mode: OutputMode) -> CmdOutcome {
     let resolve_env = match ResolveEnv::from_process_env() {
         Ok(env) => env,
         Err(err) => {
+            let msg = err.to_string();
             emit_stderr(&format_resolve_error(&err, mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
 
-    let spec = if let Some(raw) = raw_spec {
-        match VersionSpec::parse(raw) {
-            Ok(spec) => spec,
-            Err(err) => {
-                emit_stderr(&format_resolve_error(&err, mode));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
-            }
-        }
-    } else {
-        let cwd = match env::current_dir() {
-            Ok(cwd) => cwd,
-            Err(err) => {
-                emit_stderr(&format_general_error(
-                    &format!("failed to determine current directory: {err}"),
-                    mode,
-                ));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
-            }
-        };
-        match discover_request(store, &cwd, &resolve_env) {
-            Ok(Some(req)) => req.spec,
-            Ok(None) => {
-                emit_stderr(&format_general_error(
-                    "no version spec provided and no project version file or default found",
-                    mode,
-                ));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
-            }
-            Err(err) => {
-                emit_stderr(&format_resolve_error(&err, mode));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
-            }
-        }
+    let (spec, requested, source) = match resolve_install_spec(store, raw_spec, &resolve_env, mode)
+    {
+        Ok(resolved) => resolved,
+        Err(outcome) => return *outcome,
     };
 
     let config = match InstallConfig::from_env(resolve_env.offline) {
         Ok(config) => config,
         Err(err) => {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            let mut out = CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
+            out.requested = requested;
+            out.source = source;
+            return out;
         }
     };
 
     match install_spec(store, &spec, &config) {
-        Ok(InstallOutcome::Installed(version)) => match store.read_default() {
-            Ok(None) => match store.write_default(&version) {
-                Ok(()) => {
-                    println!("installed v{} (set as default)", format_version(&version));
-                    ExitCode::SUCCESS
-                }
+        Ok(InstallOutcome::Installed(version)) => {
+            let ver_str = format_version(&version);
+            match store.read_default() {
+                Ok(None) => match store.write_default(&version) {
+                    Ok(()) => println!("installed v{ver_str} (set as default)"),
+                    Err(err) => {
+                        println!("installed v{ver_str}");
+                        emit_stderr(&format!(
+                            "nbox: warning: failed to set default version: {err}"
+                        ));
+                    }
+                },
+                Ok(Some(_)) => println!("installed v{ver_str}"),
                 Err(err) => {
-                    println!("installed v{}", format_version(&version));
+                    println!("installed v{ver_str}");
                     emit_stderr(&format!(
-                        "nbox: warning: failed to set default version: {err}"
+                        "nbox: warning: failed to read default file: {err}"
                     ));
-                    ExitCode::SUCCESS
                 }
-            },
-            Ok(Some(_)) => {
-                println!("installed v{}", format_version(&version));
-                ExitCode::SUCCESS
             }
-            Err(err) => {
-                println!("installed v{}", format_version(&version));
-                emit_stderr(&format!(
-                    "nbox: warning: failed to read default file: {err}"
-                ));
-                ExitCode::SUCCESS
-            }
-        },
+            let mut out = CmdOutcome::ok();
+            out.requested = requested;
+            out.source = source;
+            out.resolved = Some(ver_str);
+            out
+        }
         Ok(InstallOutcome::AlreadyInstalled(version)) => {
-            println!("v{} is already installed", format_version(&version));
-            ExitCode::SUCCESS
+            let ver_str = format_version(&version);
+            println!("v{ver_str} is already installed");
+            let mut out = CmdOutcome::ok();
+            out.requested = requested;
+            out.source = source;
+            out.resolved = Some(ver_str);
+            out
         }
         Err(err) => {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
-            ExitCode::from(EXIT_GENERAL_ERROR)
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            let mut out = CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
+            out.requested = requested;
+            out.source = source;
+            out
         }
     }
 }
 
-fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: OutputMode) -> ExitCode {
+fn cmd_ls(
+    store: &Store,
+    remote: bool,
+    lts_only: bool,
+    limit: usize,
+    mode: OutputMode,
+) -> CmdOutcome {
     let resolve_env = match ResolveEnv::from_process_env() {
         Ok(env) => env,
         Err(err) => {
+            let msg = err.to_string();
             emit_stderr(&format_resolve_error(&err, mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
 
@@ -331,22 +462,25 @@ fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: Outpu
         let config = match InstallConfig::from_env(resolve_env.offline) {
             Ok(config) => config,
             Err(err) => {
-                emit_stderr(&format_general_error(&err.to_string(), mode));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
+                let msg = err.to_string();
+                emit_stderr(&format_general_error(&msg, mode));
+                return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
             }
         };
         let releases = match fetch_index(&config) {
             Ok(releases) => releases,
             Err(err) => {
-                emit_stderr(&format_general_error(&err.to_string(), mode));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
+                let msg = err.to_string();
+                emit_stderr(&format_general_error(&msg, mode));
+                return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
             }
         };
         let installed = match store.installed_versions() {
             Ok(versions) => versions,
             Err(err) => {
-                emit_stderr(&format_general_error(&err.to_string(), mode));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
+                let msg = err.to_string();
+                emit_stderr(&format_general_error(&msg, mode));
+                return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
             }
         };
         let filtered = releases
@@ -366,19 +500,20 @@ fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: Outpu
                 None => println!("{}{suffix}", format_version(&release.version)),
             }
         }
-        return ExitCode::SUCCESS;
+        return CmdOutcome::ok();
     }
 
     let installed = match store.installed_versions() {
         Ok(versions) => versions,
         Err(err) => {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
     if installed.is_empty() {
         println!("(none installed)");
-        return ExitCode::SUCCESS;
+        return CmdOutcome::ok();
     }
 
     let active_version = env::current_dir()
@@ -388,8 +523,9 @@ fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: Outpu
     let default_version = match store.read_default() {
         Ok(raw) => raw.and_then(|s| parse_canonical_version(strip_v(&s)).ok()),
         Err(err) => {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
 
@@ -407,15 +543,16 @@ fn cmd_ls(store: &Store, remote: bool, lts_only: bool, limit: usize, mode: Outpu
             println!("{} ({})", format_version(&ver), tags.join(", "));
         }
     }
-    ExitCode::SUCCESS
+    CmdOutcome::ok()
 }
 
-fn cmd_rm(store: &Store, raw_version: &str, mode: OutputMode) -> ExitCode {
+fn cmd_rm(store: &Store, raw_version: &str, mode: OutputMode) -> CmdOutcome {
     let version = match parse_canonical_version(strip_v(raw_version.trim())) {
         Ok(version) => version,
         Err(err) => {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
 
@@ -426,15 +563,16 @@ fn cmd_rm(store: &Store, raw_version: &str, mode: OutputMode) -> ExitCode {
     );
 
     if let Err(err) = store.remove_version(&version) {
-        emit_stderr(&format_general_error(&err.to_string(), mode));
-        return ExitCode::from(EXIT_GENERAL_ERROR);
+        let msg = err.to_string();
+        emit_stderr(&format_general_error(&msg, mode));
+        return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
     }
 
-    println!("removed v{}", format_version(&version));
+    let ver_str = format_version(&version);
+    println!("removed v{ver_str}");
     match default_state {
         Ok(_) if was_default => emit_stderr(&format!(
-            "nbox: warning: removed version {} is still configured in {}",
-            format_version(&version),
+            "nbox: warning: removed version {ver_str} is still configured in {}",
             store.default_file().display()
         )),
         Err(err) => emit_stderr(&format!(
@@ -442,31 +580,36 @@ fn cmd_rm(store: &Store, raw_version: &str, mode: OutputMode) -> ExitCode {
         )),
         Ok(_) => {}
     }
-    ExitCode::SUCCESS
+    let mut out = CmdOutcome::ok();
+    out.resolved = Some(ver_str);
+    out
 }
 
-fn cmd_default(store: &Store, raw_version: Option<&str>, mode: OutputMode) -> ExitCode {
+fn cmd_default(store: &Store, raw_version: Option<&str>, mode: OutputMode) -> CmdOutcome {
     if let Some(raw) = raw_version {
         let spec = match VersionSpec::parse(raw) {
             Ok(spec) => spec,
             Err(err) => {
+                let msg = err.to_string();
                 emit_stderr(&format_resolve_error(&err, mode));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
+                return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
             }
         };
         let installed = match store.installed_versions() {
             Ok(versions) => versions,
             Err(err) => {
-                emit_stderr(&format_general_error(&err.to_string(), mode));
-                return ExitCode::from(EXIT_GENERAL_ERROR);
+                let msg = err.to_string();
+                emit_stderr(&format_general_error(&msg, mode));
+                return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
             }
         };
         let lts_cache = match &spec {
             VersionSpec::LtsLatest | VersionSpec::LtsCodename(_) => match store.read_lts_cache() {
                 Ok(cache) => cache,
                 Err(err) => {
-                    emit_stderr(&format_general_error(&err.to_string(), mode));
-                    return ExitCode::from(EXIT_GENERAL_ERROR);
+                    let msg = err.to_string();
+                    emit_stderr(&format_general_error(&msg, mode));
+                    return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
                 }
             },
             _ => None,
@@ -475,74 +618,90 @@ fn cmd_default(store: &Store, raw_version: Option<&str>, mode: OutputMode) -> Ex
             .into_iter()
             .find(|candidate| spec.matches(candidate, lts_cache.as_ref()))
         else {
-            emit_stderr(&format_general_error(
-                &format!("no installed version matches `{}`", raw.trim()),
-                mode,
-            ));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = format!("no installed version matches `{}`", raw.trim());
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         };
         if let Err(err) = store.write_default(&version) {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
-        println!("default set to {}", format_version(&version));
-        return ExitCode::SUCCESS;
+        let ver_str = format_version(&version);
+        println!("default set to {ver_str}");
+        let mut out = CmdOutcome::ok();
+        out.requested = Some(raw.trim().to_owned());
+        out.resolved = Some(ver_str);
+        return out;
     }
 
     match store.read_default() {
         Ok(Some(ver)) => {
             println!("{ver}");
-            ExitCode::SUCCESS
+            let mut out = CmdOutcome::ok();
+            out.resolved = Some(ver);
+            out
         }
         Ok(None) => {
-            emit_stderr(&format_general_error("no default version set", mode));
-            ExitCode::from(EXIT_GENERAL_ERROR)
+            let msg = "no default version set".to_owned();
+            emit_stderr(&format_general_error(&msg, mode));
+            CmdOutcome::err(EXIT_GENERAL_ERROR, msg)
         }
         Err(err) => {
-            emit_stderr(&format_general_error(&err.to_string(), mode));
-            ExitCode::from(EXIT_GENERAL_ERROR)
+            let msg = err.to_string();
+            emit_stderr(&format_general_error(&msg, mode));
+            CmdOutcome::err(EXIT_GENERAL_ERROR, msg)
         }
     }
 }
 
-fn cmd_which(store: &Store, mode: OutputMode) -> ExitCode {
+fn cmd_which(store: &Store, mode: OutputMode) -> CmdOutcome {
     let resolve_env = match ResolveEnv::from_process_env() {
         Ok(env) => env,
         Err(err) => {
+            let msg = err.to_string();
             emit_stderr(&format_resolve_error(&err, mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
-            emit_stderr(&format_general_error(
-                &format!("failed to determine current directory: {err}"),
-                mode,
-            ));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = format!("failed to determine current directory: {err}");
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
 
     let resolved = match resolve_local(store, &cwd, &resolve_env) {
         Ok(resolved) => resolved,
         Err(err) => {
+            let code = exit_code_for_resolve_error(&err);
+            let msg = err.to_string();
             emit_stderr(&format_resolve_error(&err, mode));
-            return ExitCode::from(exit_code_for_resolve_error(&err));
+            return CmdOutcome::err(code, msg);
         }
     };
 
     let node_path = store.tool_bin(&resolved.version, ShimTool::Node);
+    let ver_str = format_version(&resolved.version);
     println!("{}", node_path.display());
-    println!("version: {}", format_version(&resolved.version));
+    println!("version: {ver_str}");
     match resolved.fallback_used {
         Some(policy) => println!("source: {} (fallback={policy})", resolved.request.source),
         None => println!("source: {}", resolved.request.source),
     }
-    ExitCode::SUCCESS
+
+    let mut out = CmdOutcome::ok();
+    out.requested = Some(resolved.request.raw);
+    out.source = Some(resolved.request.source.to_string());
+    out.resolved = Some(ver_str);
+    out.fast_path = Some(resolved.fast_path);
+    out.fallback_used = resolved.fallback_used.map(|p| p.as_str().to_owned());
+    out
 }
 
-fn cmd_doctor(store: &Store) -> ExitCode {
+fn cmd_doctor(store: &Store, logger: &Logger) -> CmdOutcome {
     let mut all_ok = true;
 
     println!("nbox_home: {}", store.root().display());
@@ -552,13 +711,16 @@ fn cmd_doctor(store: &Store) -> ExitCode {
     all_ok &= check_path_precedence(&store.shims_dir());
     all_ok &= check_subshell_command_v(&store.shims_dir());
     all_ok &= check_installed_and_default(store);
+    if let Some(log_path) = logger.path() {
+        println!("INFO log_file: {}", log_path.display());
+    }
 
     if all_ok {
         println!("status: ok");
-        ExitCode::SUCCESS
+        CmdOutcome::ok()
     } else {
         println!("status: issues found");
-        ExitCode::from(EXIT_GENERAL_ERROR)
+        CmdOutcome::err(EXIT_GENERAL_ERROR, "doctor found issues".to_owned())
     }
 }
 
@@ -773,12 +935,20 @@ fn check_installed_and_default(store: &Store) -> bool {
     }
 }
 
-fn cmd_exec(store: &Store, raw_version: &str, command: &[OsString], mode: OutputMode) -> ExitCode {
+fn cmd_exec(
+    store: &Store,
+    raw_version: &str,
+    command: &[OsString],
+    mode: OutputMode,
+    logger: &Logger,
+    started: Instant,
+) -> CmdOutcome {
     let mut resolve_env = match ResolveEnv::from_process_env() {
         Ok(env) => env,
         Err(err) => {
+            let msg = err.to_string();
             emit_stderr(&format_resolve_error(&err, mode));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
     resolve_env.nbox_version = Some(raw_version.to_owned());
@@ -786,19 +956,19 @@ fn cmd_exec(store: &Store, raw_version: &str, command: &[OsString], mode: Output
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
-            emit_stderr(&format_general_error(
-                &format!("failed to determine current directory: {err}"),
-                mode,
-            ));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = format!("failed to determine current directory: {err}");
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
 
     let resolved = match resolve_local(store, &cwd, &resolve_env) {
         Ok(resolved) => resolved,
         Err(err) => {
+            let code = exit_code_for_resolve_error(&err);
+            let msg = err.to_string();
             emit_stderr(&format_resolve_error(&err, mode));
-            return ExitCode::from(exit_code_for_resolve_error(&err));
+            return CmdOutcome::err(code, msg);
         }
     };
 
@@ -807,18 +977,31 @@ fn cmd_exec(store: &Store, raw_version: &str, command: &[OsString], mode: Output
     let new_path = match prepend_path(&version_bin_dir, current_path.as_ref()) {
         Ok(path) => path,
         Err(err) => {
-            emit_stderr(&format_general_error(
-                &format!("failed to construct PATH: {err}"),
-                mode,
-            ));
-            return ExitCode::from(EXIT_GENERAL_ERROR);
+            let msg = format!("failed to construct PATH: {err}");
+            emit_stderr(&format_general_error(&msg, mode));
+            return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
         }
     };
 
     let Some((program, rest)) = command.split_first() else {
-        emit_stderr(&format_general_error("missing command after `--`", mode));
-        return ExitCode::from(EXIT_GENERAL_ERROR);
+        let msg = "missing command after `--`".to_owned();
+        emit_stderr(&format_general_error(&msg, mode));
+        return CmdOutcome::err(EXIT_GENERAL_ERROR, msg);
     };
+
+    // Emit before `execve` because a successful `exec` replaces this process and never returns.
+    logger.emit(|| {
+        let mut ev = LogEvent::base(LogMode::Cli, "exec", mode, started);
+        ev.cwd = Some(cwd.display().to_string());
+        ev.requested = Some(resolved.request.raw.clone());
+        ev.source = Some(resolved.request.source.to_string());
+        ev.resolved = Some(format_version(&resolved.version));
+        ev.fast_path = Some(resolved.fast_path);
+        ev.fallback_used = resolved.fallback_used.map(|p| p.as_str().to_owned());
+        ev.offline = Some(resolve_env.offline.is_offline());
+        ev.fallback_policy = Some(resolve_env.fallback.as_str().to_owned());
+        ev
+    });
 
     let exec_err = Command::new(program)
         .args(rest)
@@ -826,14 +1009,12 @@ fn cmd_exec(store: &Store, raw_version: &str, command: &[OsString], mode: Output
         .env("PATH", new_path)
         .exec();
 
-    emit_stderr(&format_general_error(
-        &format!(
-            "failed to execute {}: {exec_err}",
-            Path::new(program).display()
-        ),
-        mode,
-    ));
-    ExitCode::from(EXIT_NOT_FOUND)
+    let msg = format!(
+        "failed to execute {}: {exec_err}",
+        Path::new(program).display()
+    );
+    emit_stderr(&format_general_error(&msg, mode));
+    CmdOutcome::err(EXIT_NOT_FOUND, msg)
 }
 
 fn is_executable_file(path: &Path) -> bool {

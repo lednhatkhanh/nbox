@@ -127,6 +127,19 @@ When a fallback is used, `nbox which` reports `source: <origin> (fallback=<polic
 
 When `NBOX_AUTO_INSTALL=1` and `NBOX_OFFLINE` is **not** `1`/`true`, shims (`node`, `npm`, `npx`) automatically download and install a missing requested version on demand. This requires write access to `$NBOX_HOME` and network access.
 
+### Opt-In Diagnostic Logging (`NBOX_LOG_FILE`)
+
+Logging is **disabled by default** (zero filesystem activity or allocations on the hot path). Set `NBOX_LOG_FILE` to append one structured JSON Lines (`.jsonl`) record per shim or CLI invocation:
+
+```sh
+export NBOX_LOG_FILE="$HOME/.nbox/nbox.jsonl"
+```
+
+Each line records schema version (`v`), timestamp (`ts_ms`), `pid`, `nbox_version`, `mode` (`shim` / `cli`), `command`, `outcome` (`ok` / `error`), `exit_code`, `duration_us`, `tty`, `cwd`, and resolution details (`requested`, `source`, `resolved`, `fast_path`, `fallback_used`, `auto_installed`, `offline`, `fallback_policy`, `error`). Command arguments and environment variables are never logged.
+
+- **Fail-open:** I/O errors (for example, inside a read-only sandbox that inherited `NBOX_LOG_FILE`) are silently ignored and never affect `node`, `npm`, `npx`, or `stderr`.
+- **Automatic rotation:** When the log file reaches 10 MiB, `nbox` rotates it to `<path>.1` (single-generation) before appending.
+
 ## Environment Variables
 
 | Variable | Default | Purpose |
@@ -138,5 +151,6 @@ When `NBOX_AUTO_INSTALL=1` and `NBOX_OFFLINE` is **not** `1`/`true`, shims (`nod
 | `NBOX_AUTO_INSTALL` | unset | When set to `1` and `NBOX_OFFLINE` is not active, shims install missing versions on demand. |
 | `NBOX_STOP_DIR` | unset | Optional ancestor directory where the upward project-file walk stops (inclusive). Ignored if not an ancestor of `cwd`. |
 | `NBOX_DIST_URL` | `https://nodejs.org/dist` | Override base URL for `index.json`, tarballs, and `SHASUMS256.txt` (mirrors or local tests). Only `http://` and `https://` are allowed. |
+| `NBOX_LOG_FILE` | unset | Opt-in path for append-only JSONL diagnostic logs (fail-open; rotates at 10 MiB to `<path>.1`). |
 
 Non-UTF-8 values in `NBOX_VERSION`, `NBOX_OFFLINE`, `NBOX_FALLBACK`, or `NBOX_AUTO_INSTALL`, or unrecognized values in `NBOX_FALLBACK`, fail explicitly with exit code `1`.

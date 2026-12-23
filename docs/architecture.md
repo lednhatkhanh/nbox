@@ -27,10 +27,12 @@ In shim mode, `src/shim.rs`:
 | `src/install.rs` | Bounded `ureq` HTTP client, streaming SHA-256 verification, hardened pure-Rust `.tar.gz` extraction, atomic `rename`. |
 | `src/cli.rs` | `clap` derive CLI (`init`, `install`, `ls`, `rm`, `default`, `which`, `doctor`, `exec`). |
 | `src/diag.rs` | TTY vs non-TTY diagnostic formatting and exit code mapping. |
+| `src/log.rs` | Opt-in, fail-open JSONL logger (`NBOX_LOG_FILE`) with 10 MiB rotation. |
 | `tests/resolution.rs` | Precedence, `engines.node` ranges, `.nvmrc` comments, fallback policies. |
 | `tests/readonly.rs` | `chmod 555` `$NBOX_HOME` and parallel shim invocations. |
 | `tests/installer.rs` | Local mock HTTP server verifying install, SHA-256 mismatch rejection, concurrent race, and offline rejection. |
 | `tests/cli.rs` | End-to-end CLI command tests. |
+| `tests/logging.rs` | Opt-in JSONL logging, fast-path/fallback fields, fail-open read-only behavior, and rotation. |
 | `tests/security.rs` | Path traversal, symlink/hardlink escape, mode-bit stripping, conflicting `SHASUMS256.txt`, size-bound tests. |
 | `tests/agent_sandbox.rs` | Non-TTY diagnostic structure, zero ANSI escapes, exit codes, sandboxed env tests. |
 | `tests/common/mod.rs` | Shared test fixtures and `run_output` helper (handles Linux `ETXTBSY` under parallel threads). |

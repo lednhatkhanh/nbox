@@ -54,7 +54,7 @@ flowchart LR
 Download a prebuilt binary from [GitHub Releases](https://github.com/lednhatkhanh/nbox/releases) (`darwin-arm64`, `linux-x64`, `linux-arm64`):
 
 ```sh
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 PLATFORM="darwin-arm64" # or linux-x64 / linux-arm64
 BASE="https://github.com/lednhatkhanh/nbox/releases/download/${VERSION}"
 ARCHIVE="nbox-${VERSION}-${PLATFORM}.tar.gz"
