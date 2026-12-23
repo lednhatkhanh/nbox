@@ -13,7 +13,7 @@
 Prebuilt archives are published for `darwin-arm64`, `linux-x64`, and `linux-arm64` along with `SHA256SUMS.txt`:
 
 ```sh
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 PLATFORM="darwin-arm64" # or linux-x64 / linux-arm64
 BASE="https://github.com/lednhatkhanh/nbox/releases/download/${VERSION}"
 ARCHIVE="nbox-${VERSION}-${PLATFORM}.tar.gz"

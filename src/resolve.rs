@@ -351,6 +351,8 @@ pub struct ResolvedVersion {
     pub request: VersionRequest,
     /// Set when a fallback policy (other than direct match) was used.
     pub fallback_used: Option<FallbackPolicy>,
+    /// `true` when resolved via the O(1) exact-pin check without scanning `$NBOX_HOME/versions`.
+    pub fast_path: bool,
 }
 
 /// Errors produced during version discovery or local matching.
@@ -522,6 +524,7 @@ pub fn resolve_local(
             version: target.clone(),
             request,
             fallback_used: None,
+            fast_path: true,
         });
     }
 
@@ -536,6 +539,7 @@ pub fn resolve_local(
             version,
             request,
             fallback_used: None,
+            fast_path: false,
         });
     }
 
@@ -544,6 +548,7 @@ pub fn resolve_local(
             version,
             request,
             fallback_used: Some(env.fallback),
+            fast_path: false,
         });
     }
 

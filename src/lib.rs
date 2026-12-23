@@ -8,6 +8,7 @@ compile_error!("nbox only supports modern macOS (27+) and Linux; Windows is not 
 pub mod cli;
 pub mod diag;
 pub mod install;
+pub mod log;
 pub mod resolve;
 pub mod shim;
 pub mod store;
